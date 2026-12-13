@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Pointtake</title>
+  <link rel="icon" href="/icon.svg">
+  <link rel="stylesheet" href="/style.css">
+  <script defer src="/app.js"></script>
+</head>
+<body>
+  <header>
+    <h1><img src="/icon.svg" width="32" height="32" alt="">Pointtake</h1>
+    <select id="library" aria-label="Saved recordings"><option>Saved recordings</option></select>
+    <button id="record" class="primary" disabled>Record</button>
+    <button id="stop" hidden>Stop &amp; save</button>
+  </header>
+  <main>
+    <div class="bar">
+      <strong id="status" role="status">Ready</strong>
+      <meter id="meter" aria-label="Microphone level" min="0" max="1" hidden></meter>
+      <span id="clock"></span>
+      <span id="size"></span>
+    </div>
+    <p id="error" role="alert" hidden></p>
+    <div class="layout">
+      <section>
+        <div id="stage">
+          <div id="welcome">
+            <img src="/icon.svg" width="66" height="66" alt="">
+            <h2>Show what you mean</h2>
+            <p>Choose <b>Record</b>, share a window or tab and allow your microphone. Click the preview as you speak to place a mark.</p>
+            <small>Saved on this device · Capture is off</small>
+          </div>
+          <video id="video" playsinline controlslist="nofullscreen" disablepictureinpicture hidden></video>
+          <div id="overlay"></div>
+        </div>
+        <div class="bar">
+          <span id="hint">Keep this window beside the app you want to show.</span>
+          <button id="recover" hidden>Recover recording</button>
+          <button id="folder" hidden>Open folder</button>
+          <button id="export" class="primary" hidden>Export locally</button>
+        </div>
+      </section>
+      <aside>
+        <h2 id="heading">Marks</h2>
+        <div id="marks"></div>
+        <div id="transcript" hidden>
+          <h2>Transcript</h2>
+          <div id="speech"></div>
+        </div>
+      </aside>
+    </div>
+  </main>
+</body>
+</html>

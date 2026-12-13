@@ -1,0 +1,21 @@
+# Local recordings and exports
+/recordings/
+/exports/
+*.webm
+*.mkv
+*.mp4
+*.opus
+*.wav
+*.vtt
+*.srt
+
+# Local dependencies, configuration and build output
+.env
+.env.*
+.venv/
+__pycache__/
+.pytest_cache/
+node_modules/
+dist/
+build/
+.DS_Store

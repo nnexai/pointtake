@@ -1,6 +1,6 @@
 """Non-focusing niri Mark control. Only the recorder owns the other socket end."""
 import json
-import socket
+import sys
 import time
 
 import pointer
@@ -61,9 +61,11 @@ def layer(monitor):
 
 
 class Panel:
-    def __init__(self, monitor, channel, source, frame, tab):
-        self.monitor, self.channel = monitor, channel
+    def __init__(self, monitor, send, source, frame, tab, started):
+        self.monitor, self.send = monitor, send
         self.source, self.frame, self.tab = source, frame, tab
+        self.started = started
+        self.saving_time = False
         self.mapping = self.surface = self.flash = None
         self.timer = self.clear = None
         self.win = layer(monitor)
@@ -75,17 +77,45 @@ class Panel:
         box = Gtk.Box(spacing=5)
         box.add_css_class("panel")
         self.win.set_child(box)
-        self.label = Gtk.Label(label="● REC", hexpand=True, xalign=1)
+        self.label = Gtk.Label(hexpand=True, xalign=.5, width_chars=11)
         box.append(self.label)
-        for text, callback in [("Mark", self.arm), ("↕", self.move)]:
+        self.clock()
+        GLib.timeout_add(500, self.clock)
+        for text, callback in [("Mark", self.arm), ("Save time", self.save_time),
+                               ("Stop & save", self.stop), ("↕", self.move)]:
             button = Gtk.Button(label=text)
             button.connect("clicked", lambda _, fn=callback: fn())
             if text == "Mark":
                 button.add_css_class("mark")
-            if text == "↕":
+            elif text == "Save time":
+                button.set_tooltip_text("Save this moment and place the mark in replay")
+            elif text == "Stop & save":
+                button.add_css_class("stop")
+            elif text == "↕":
                 button.set_tooltip_text("Move to opposite corner")
             box.append(button)
         self.win.present()
+
+    def clock(self):
+        if not self.clear:
+            seconds = max(0, int(time.time() - self.started / 1000))
+            self.label.set_text(f"● {seconds // 60:02}:{seconds % 60:02}")
+        return True
+
+    def stop(self):
+        self.win.set_sensitive(False)
+        self.status("Stopping…")
+        self.send(b"stop")
+
+    def save_time(self):
+        if not self.saving_time:
+            self.saving_time = True
+            self.status("Saving…")
+            self.submit(time.time() * 1000)
+
+    def submit(self, at, **point):
+        self.send(json.dumps(dict(at=at, frame=self.frame, output=self.monitor.get_connector(),
+                                  **point)).encode())
 
     def move(self):
         self.bottom = not self.bottom
@@ -99,8 +129,8 @@ class Panel:
         self.label.set_text("● " + text)
 
         def reset():
-            self.label.set_text("● REC")
             self.clear = None
+            self.clock()
             return False
 
         self.clear = GLib.timeout_add(3500, reset)
@@ -122,6 +152,8 @@ class Panel:
         return state, bounds
 
     def arm(self):
+        if self.saving_time:
+            return
         if self.surface:
             self.close()
         try:
@@ -224,14 +256,17 @@ class Panel:
             # Swallow a second click while waiting for the recorder and showing the ring.
             self.restart_timer()
             self.canvas.queue_draw()
-            self.channel.send(json.dumps(dict(at=self.at, x=u, y=v, frame=self.frame,
-                                              output=self.monitor.get_connector())).encode())
+            self.submit(self.at, x=u, y=v)
         except pointer.Refused as exc:
             self.close(str(exc))
         except (OSError, KeyError, TypeError, ValueError):
             self.close("Check recording and shared app")
 
     def confirm(self, reply):
+        if self.saving_time:
+            self.saving_time = False
+            self.status("Time saved" if reply == "t" else "Check Marks")
+            return
         if not self.flash or not self.surface:
             return
         if reply != "p":
@@ -337,8 +372,15 @@ def main():
     gi.require_version("Gdk", "4.0")
     from gi.repository import Gdk, GLib, Gtk, Gtk4LayerShell as Layer
 
-    channel = socket.socket(fileno=0)
-    options = json.loads(channel.recv(512))
+    # Read unbuffered lines so GLib sees each pending message.
+    channel = sys.stdin.buffer.raw
+
+    def send(packet):
+        sys.stdout.buffer.write(packet + b"\n")
+        sys.stdout.buffer.flush()
+
+    options = json.loads(channel.readline(512))
+    options.pop("monitor")  # On niri the verified cast identifies the display.
     display = Gdk.Display.get_default()
     style = Gtk.CssProvider()
     style.load_from_data(b"""
@@ -349,17 +391,18 @@ def main():
       .light .panel { background: #f5f7f6; color: #172f30; box-shadow: inset 0 0 0 1px #819793; }
       .light .panel button { background: #dcebe7; color: #172f30; }
       .panel button.mark, .light .panel button.mark { background: #ffce42; color: #12282c; }
+      .panel button.stop, .light .panel button.stop { background: #ad2525; color: white; }
       .panel button:hover, .light .panel button:hover { background: #217765; color: white; }
     """)
     Gtk.StyleContext.add_provider_for_display(display, style, Gtk.STYLE_PROVIDER_PRIORITY_USER)
-    panels = [Panel(monitor, channel, **options) for monitor in display.get_monitors()]
+    panels = [Panel(monitor, send, **options) for monitor in display.get_monitors()]
     if not panels:
         return
     loop = GLib.MainLoop()
 
     def receive(*_):
         try:
-            packet = channel.recv(512)
+            packet = channel.readline(512)
             if not packet:
                 loop.quit()
                 return False
@@ -385,7 +428,7 @@ def main():
             return False
 
     GLib.io_add_watch(channel.fileno(), GLib.IO_IN | GLib.IO_HUP, receive)
-    channel.send(b"ready")
+    send(b"ready")
     loop.run()
 
 

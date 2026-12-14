@@ -17,8 +17,10 @@ final class Guide: NSView {
     let bar = makePanel(), cover = makePanel()
     let status = NSTextField(labelWithString: "REC")
     let help = NSTextField(labelWithString: "")
+    let align = NSButton()
     var size = [Int]()
-    var monitor = false
+    var monitor = false, tab = false, savingTime = false
+    var started = 0.0, resumeClock = 0.0
     var area: NSRect?
     var start: NSPoint?, drag: NSRect?, hit: NSPoint?
     var pressed = 0.0
@@ -43,22 +45,47 @@ final class Guide: NSView {
         guard !screens.isEmpty else { return }
         let next = screens.firstIndex(where: { $0 == bar.screen }).map { ($0 + 1) % screens.count } ?? 0
         moveBar(to: screens[next])
-        status.stringValue = "REC"
+        resumeClock = 0
+        updateClock()
+    }
+
+    func feedback(_ text: String) {
+        resumeClock = Date().timeIntervalSince1970 + 3
+        status.stringValue = text
+    }
+
+    @objc func updateClock() {
+        let now = Date().timeIntervalSince1970
+        guard now >= resumeClock else { return }
+        let seconds = max(0, Int(now - started))
+        status.stringValue = String(format: "● %02d:%02d", seconds / 60, seconds % 60)
+    }
+
+    func updateAlignment() {
+        let matches = monitor ? matchingScreens().count : 0
+        align.title = matches > 0 ? "Next display" : "Redraw area"
+        align.target = self
+        align.action = matches > 0 ? #selector(nextScreen) : #selector(reset)
+        align.isHidden = matches == 1
+        if let stack = bar.contentView as? NSStackView { bar.setContentSize(stack.fittingSize) }
     }
 
     func show(on screen: NSScreen) {
         let mark = NSButton(title: "Mark", target: self, action: #selector(arm))
-        let redraw = monitor ? NSButton(title: "Next display", target: self, action: #selector(nextScreen)) :
-            NSButton(title: "Redraw area", target: self, action: #selector(reset))
+        let time = NSButton(title: "Save time", target: self, action: #selector(saveTime))
+        time.toolTip = "Save this moment and place the mark in replay"
         let screens = monitor ? matchingScreens() : []
-        redraw.isHidden = monitor && screens.count == 1
+        updateAlignment()
+        updateClock()
+        Timer.scheduledTimer(timeInterval: 0.5, target: self, selector: #selector(updateClock),
+                             userInfo: nil, repeats: true)
         status.alignment = .center
         status.font = .boldSystemFont(ofSize: 13)
         status.textColor = .white
         status.widthAnchor.constraint(equalToConstant: 104).isActive = true
         let stop = NSButton(title: "Stop & save", target: self, action: #selector(stopRecording))
         stop.bezelColor = .systemRed
-        let stack = NSStackView(views: [status, mark, redraw, stop])
+        let stack = NSStackView(views: [status, mark, time, align, stop])
         stack.edgeInsets = NSEdgeInsets(top: 7, left: 12, bottom: 7, right: 10)
         stack.wantsLayer = true
         stack.layer?.backgroundColor = NSColor(calibratedRed: 0.06, green: 0.17, blue: 0.19, alpha: 1).cgColor
@@ -96,34 +123,54 @@ final class Guide: NSView {
         timer?.invalidate()
         start = nil; drag = nil; hit = nil
         cover.orderOut(nil)
-        status.stringValue = message
+        feedback(message)
         bar.orderFrontRegardless()
+    }
+
+    func submit(_ at: Double, point: NSPoint? = nil) {
+        var event: [String: Any] = ["output": "mac", "frame": size, "at": at]
+        if let p = point, let box = area {
+            event["x"] = (p.x - box.minX) / box.width
+            event["y"] = (p.y - box.minY) / box.height
+        }
+        if let data = try? JSONSerialization.data(withJSONObject: event) {
+            FileHandle.standardOutput.write(data + [10])
+        }
+    }
+
+    @objc func saveTime() {
+        guard !savingTime else { return }
+        savingTime = true
+        feedback("Saving…")
+        submit(Date().timeIntervalSince1970 * 1000)
     }
 
     @objc func stopRecording(_ button: NSButton) {
         button.isEnabled = false
-        status.stringValue = "Stopping…"
+        feedback("Stopping…")
         FileHandle.standardOutput.write(Data("stop\n".utf8))
     }
 
     @objc func reset() { area = nil; arm() }
 
     @objc func arm() {
-        guard let screen = bar.screen else { return }
-        if monitor && !matchingScreens().contains(screen) {
+        guard !savingTime, let screen = bar.screen else { return }
+        let automatic = monitor && !matchingScreens().isEmpty
+        if automatic && !matchingScreens().contains(screen) {
             nextScreen()
-            status.stringValue = "Check display"
+            feedback("Check display")
             return
         }
         if cover.frame != screen.frame { area = nil }
         cover.setFrame(screen.frame, display: false)
         bar.orderOut(nil)
         cover.orderFrontRegardless()
-        if monitor {
+        if automatic {
             area = bounds
             prompt("Click the target on this display.")
         } else {
-            prompt(area == nil ? "Drag around the shared picture." : "Check the border, then click a target.")
+            let dragHint = tab ? "Drag around the page, excluding the toolbar." : "Drag around the entire shared picture."
+            prompt(area == nil ? dragHint : "Check the border, then click a target.")
         }
     }
 
@@ -184,18 +231,18 @@ final class Guide: NSView {
         }
         hit = a
         prompt("Saving mark…")
-        let event: [String: Any] = ["output": "mac", "frame": size, "at": pressed,
-                                    "x": (a.x - box.minX) / box.width, "y": (a.y - box.minY) / box.height]
-        if let data = try? JSONSerialization.data(withJSONObject: event) {
-            FileHandle.standardOutput.write(data + [10])
-        }
+        submit(pressed, point: a)
     }
 
     func receive(_ message: [String: Any]) {
         if let frame = message["frame"] as? [Int] {
             size = frame
             area = nil
+            updateAlignment()
             closeGuide("Size changed")
+        } else if let reply = message["reply"] as? String, savingTime {
+            savingTime = false
+            feedback(reply == "t" ? "Time saved" : "Check Marks")
         } else if let reply = message["reply"] as? String, hit != nil {
             timer?.invalidate()
             let result = reply == "p" ? "Mark saved" : reply == "t" ? "Time saved" : "Save unconfirmed. Check Marks."
@@ -216,6 +263,8 @@ guard let screen = NSScreen.main, let first = readLine(),
       let frame = options["frame"] as? [Int] else { exit(1) }
 let guide = Guide(frame: .zero)
 guide.size = frame
+guide.started = (options["started"] as? Double ?? Date().timeIntervalSince1970 * 1000) / 1000
+guide.tab = options["tab"] as? Bool == true
 guide.monitor = options["monitor"] as? Bool == true
 guide.show(on: screen)
 FileHandle.standardOutput.write(Data("ready\n".utf8))

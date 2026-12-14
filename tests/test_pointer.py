@@ -110,6 +110,56 @@ class PointerTests(unittest.TestCase):
                 pointer.mark("sample")
             client.sendall.assert_not_called()
 
+    def test_desktop_pipe_mark_time_and_stop(self):
+        # Real pipes with both launch paths. Queue stop in the same write as
+        # the last event to catch read-ahead blocking select indefinitely.
+        helper = r'''#!/usr/bin/env python3
+import json, sys, time
+options = json.loads(input())
+assert options["frame"] == [640, 480] and options["started"] == 10
+assert options["monitor"] == (sys.argv[0].endswith("pointtake-mark"))
+print("ready", flush=True)
+mark = dict(output="sample", at=time.time()*1000, x=.25, y=.75, frame=options["frame"])
+print(json.dumps(mark), flush=True)
+assert json.loads(input())["reply"] == "p"
+print(json.dumps(dict(output="sample", at=time.time()*1000, frame=options["frame"])) + "\nstop", flush=True)
+assert json.loads(input())["reply"] == "t"
+'''
+        class Recorder(BytesIO):
+            def write(self, data):
+                event = json.loads(data)
+                if "token" in event:
+                    pointer.pending[event["token"]].put(b"p" if "x" in event else b"t")
+                return super().write(data)
+
+        for platform in ("darwin", "linux"):
+            left, right = socket.socketpair()
+            with self.subTest(platform=platform), left, right, tempfile.TemporaryDirectory() as tmp, \
+                    patch.object(pointer.sys, "platform", platform), \
+                    patch.object(pointer, "__file__", str(Path(tmp) / "pointer.py")), \
+                    patch.dict(os.environ, NIRI_SOCKET="sample", WAYLAND_DISPLAY="sample"):
+                script = Path(tmp) / ("pointtake-mark" if platform == "darwin" else "controls.py")
+                script.write_text(helper)
+                script.chmod(0o700)
+                path = Path(tmp) / "pointer.sock"
+                handler = Mock(wfile=Recorder(), connection=left)
+                req = dict(locate=False, monitor=True, frame=[640, 480], started=10)
+                thread = threading.Thread(target=pointer.serve, args=(handler, path, req, "sample"))
+                thread.start()
+                thread.join(4)
+                if thread.is_alive():
+                    right.close()
+                    thread.join(2)
+                    self.fail("Panel failed to stop")
+                start, panel, mark, stamp, stop = map(json.loads, handler.wfile.getvalue().splitlines())
+                self.assertEqual(start["ready"], "screen" if platform == "darwin" else "time")
+                self.assertEqual(panel, {"panel": True})
+                self.assertEqual((mark["x"], mark["y"], mark["aligned"]), (.25, .75, [640, 480]))
+                self.assertNotIn("x", stamp)
+                self.assertEqual(stop, {"stop": True})
+                self.assertFalse(path.exists())
+                self.assertNotIn("sample", pointer.panels)
+
     def test_shortcut_relay_and_lifetime(self):
         ready = threading.Event()
         class Recorder(BytesIO):

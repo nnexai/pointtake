@@ -156,42 +156,43 @@ def resize(take, frame):
         panel.send(json.dumps({"frame": frame}).encode())
 
 
-class MacPanel:
-    """macOS lacks Unix SOCK_SEQPACKET. One outstanding mark, one line per message."""
-    def __init__(self):
-        self.process = subprocess.Popen([Path(__file__).with_name("pointtake-mark")],
-                                        stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+class PanelProcess:
+    """One line per message on both desktops. No global input or capture hook."""
+
+    def __init__(self, options):
+        if sys.platform == "darwin":
+            command = [Path(__file__).with_name("pointtake-mark")]
+            env = None
+        else:
+            command = ["/usr/bin/python3", Path(__file__).with_name("controls.py")]
+            env = dict(os.environ, GDK_BACKEND="wayland", GSK_RENDERER="cairo")
+        # No read-ahead: select must see a stop queued immediately after a mark.
+        self.process = subprocess.Popen(command, env=env, stdin=subprocess.PIPE,
+                                        stdout=subprocess.PIPE, bufsize=0)
+        try:
+            self.send(json.dumps(options).encode())
+        except OSError:
+            self.close()
+            raise
 
     def fileno(self):
         return self.process.stdout.fileno()
 
     def send(self, packet):
+        # Each short update is a single atomic write, including the newline.
         self.process.stdin.write(packet + b"\n")
-        self.process.stdin.flush()
 
-    def recv(self, size):
-        return self.process.stdout.readline(size).rstrip(b"\n")
+    def read(self):
+        return self.process.stdout.readline(512).rstrip(b"\n")
 
     def close(self):
         self.process.stdin.close()
         self.process.stdout.close()
-
-
-def launch_panel(source, frame, tab, monitor):
-    if sys.platform == "darwin":
-        parent = MacPanel()
-        process = parent.process
-    else:
-        parent, child = socket.socketpair(type=socket.SOCK_SEQPACKET)
-        with child:
-            process = subprocess.Popen(
-                ["/usr/bin/python3", Path(__file__).with_name("controls.py")],
-                stdin=child, env=dict(os.environ, GDK_BACKEND="wayland", GSK_RENDERER="cairo"))
-    options = {"source": source, "frame": frame, "tab": tab}
-    if monitor:
-        options["monitor"] = True
-    parent.send(json.dumps(options).encode())
-    return parent, process
+        try:
+            self.process.wait(timeout=.5)
+        except subprocess.TimeoutExpired:
+            self.process.kill()
+            self.process.wait()
 
 
 def relay(event, send, spatial):
@@ -215,7 +216,8 @@ def serve(handler, path, request, take=None):
     if not isinstance(request, dict) or type(request.get("locate")) is not bool:
         raise ValueError
     frame = request.get("frame")
-    if not valid_frame(frame):
+    started = request.get("started", int(time.time() * 1000))
+    if not valid_frame(frame) or type(started) is not int or not 0 <= started < 2**53:
         raise ValueError
     source = None
     if request["locate"]:
@@ -229,19 +231,21 @@ def serve(handler, path, request, take=None):
 
     with socket.socket(socket.AF_UNIX) as listener:
         listener.bind(str(path))
-        panel = process = None
+        panel = None
         try:
             listener.listen(1)
             handler.send_response(200)
             handler.send_header("Content-Type", "application/x-ndjson")
             handler.end_headers()
-            mode = "time" if not source else "display" if isinstance(source[1], str) else "window"
             monitor = sys.platform == "darwin" and request.get("monitor") is True
-            send({"ready": "screen" if monitor else mode})
+            mode = "screen" if monitor or (source and isinstance(source[1], str)) else (
+                "window" if source else "time")
+            send({"ready": mode})
             if take and (sys.platform == "darwin" or
                          (os.environ.get("WAYLAND_DISPLAY") and os.environ.get("NIRI_SOCKET"))):
                 try:
-                    panel, process = launch_panel(source, frame, request.get("tab") is True, monitor)
+                    panel = PanelProcess(dict(source=source, frame=frame, tab=request.get("tab") is True,
+                                              monitor=monitor, started=started))
                     panels[take] = panel
                 except OSError:
                     send({"panel": False})
@@ -256,7 +260,7 @@ def serve(handler, path, request, take=None):
                     return
                 if panel in ready:
                     try:
-                        packet = panel.recv(512)
+                        packet = panel.read()
                         if not packet:
                             raise ConnectionError
                         if packet == b"ready":
@@ -266,6 +270,8 @@ def serve(handler, path, request, take=None):
                             send({"stop": True})
                             return
                         event = json.loads(packet)
+                        if not isinstance(event, dict):
+                            raise ValueError
                         output = event.pop("output")
                         size = event.pop("frame")
                         if not valid_frame(size):
@@ -293,12 +299,6 @@ def serve(handler, path, request, take=None):
             panels.pop(take, None)
             if panel:
                 panel.close()
-            if process:
-                try:
-                    process.wait(timeout=.5)
-                except subprocess.TimeoutExpired:
-                    process.kill()
-                    process.wait()
 
 
 def mark(path, time_only=False):

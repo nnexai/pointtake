@@ -44,7 +44,8 @@ class ControlTests(unittest.TestCase):
         panel.monitor = Mock()
         panel.monitor.get_connector.return_value = "example"
         panel.canvas = Mock()
-        panel.channel = Mock()
+        panel.send = Mock()
+        panel.saving_time = False
         panel.state = "original"
         panel.check = Mock(return_value=(panel.state, None))
         panel.canvas.get_width.return_value = 1280
@@ -57,6 +58,33 @@ class ControlTests(unittest.TestCase):
         panel.rect = panel.flash = None
         return panel
 
+    def test_time_and_stop_from_bar_do_not_need_alignment(self):
+        panel = self.panel()
+        panel.win = Mock()
+        panel.status = Mock()
+        with patch.object(controls.time, "time", return_value=2.5):
+            panel.save_time()
+            panel.save_time()
+        panel.check.assert_not_called()
+        panel.send.assert_called_once()
+        self.assertEqual(json.loads(panel.send.call_args.args[0]),
+                         {"at": 2500, "frame": FRAME, "output": "example"})
+        panel.confirm("t")
+        panel.status.assert_called_with("Time saved")
+        self.assertFalse(panel.saving_time)
+        panel.stop()
+        panel.send.assert_called_with(b"stop")
+        panel.win.set_sensitive.assert_called_once_with(False)
+
+    def test_display_auto_alignment_requires_matching_cast(self):
+        cast = dict(CAST, target={"Output": {"name": "example"}})
+        replies = [None, OUTPUT, {"is_open": False}, [cast]]
+        with patch.object(pointer, "niri", return_value=replies):
+            _, bounds = controls.snapshot("example", [1, "example"], [1920, 1200])
+            self.assertEqual(bounds, (0, 0, 1280, 800))
+            with self.assertRaises(pointer.Refused):
+                controls.snapshot("other", [1, "example"], [1920, 1200])
+
     def test_draw_then_click_timestamps_press_not_arming_or_release(self):
         panel = self.panel()
         gesture = Mock()
@@ -64,10 +92,10 @@ class ControlTests(unittest.TestCase):
         with patch.object(controls.time, "time", side_effect=[2, 5, 5.4]):
             panel.begin(gesture, 16, 160)
             panel.end(gesture, 960, 624)
-            panel.channel.send.assert_not_called()
+            panel.send.assert_not_called()
             panel.begin(gesture, 496, 472)
             panel.end(gesture, 0, 0)
-        self.assertEqual(json.loads(panel.channel.send.call_args.args[0]),
+        self.assertEqual(json.loads(panel.send.call_args.args[0]),
                          {"at": 5000, "x": .5, "y": .5, "frame": FRAME, "output": "example"})
         panel.confirm("?")
         panel.close.assert_called_once_with("Check Marks. Save unconfirmed.")
@@ -81,7 +109,7 @@ class ControlTests(unittest.TestCase):
             gesture.get_current_button.return_value = button
             panel.begin(gesture, 496, 472)
             panel.end(gesture, dx, 0)
-            panel.channel.send.assert_not_called()
+            panel.send.assert_not_called()
             panel.close.assert_called_once()
 
     def test_guide_actions_do_not_mark_even_over_a_shared_display(self):
@@ -112,7 +140,7 @@ class ControlTests(unittest.TestCase):
         self.assertEqual(panel.mapping, (panel.state, (16, 160, 960, 624)))
         press("Cancel")
         panel.close.assert_called_once_with()
-        panel.channel.send.assert_not_called()
+        panel.send.assert_not_called()
 
     def test_missed_target_keeps_overlay_for_correction(self):
         panel = self.panel()
@@ -122,11 +150,11 @@ class ControlTests(unittest.TestCase):
         panel.begin(gesture, 1050, 320)
         panel.end(gesture, 0, 0)
         panel.close.assert_not_called()
-        panel.channel.send.assert_not_called()
+        panel.send.assert_not_called()
         self.assertIn("inside", panel.guidance()[0])
         panel.begin(gesture, 496, 472)
         panel.end(gesture, 0, 0)
-        panel.channel.send.assert_called_once()
+        panel.send.assert_called_once()
 
     def test_guidance_distinguishes_page_and_window(self):
         panel = self.panel()

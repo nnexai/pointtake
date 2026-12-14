@@ -27,7 +27,7 @@ function error(text = '') {
 function lock(value) {
   busy = value;
   for (const button of sourceButtons) button.disabled = busy;
-  for (const id of ['newTake', 'park', 'recover', 'transcribe', 'export', 'engine', 'folder',
+  for (const id of ['newTake', 'park', 'whole', 'skip', 'recover', 'transcribe', 'export', 'engine', 'folder',
     'original', 'openExport', 'trash', 'remove', 'undo', 'copyPath']) $(id).disabled = busy;
   library.disabled = busy || !takes.length;
 }
@@ -60,6 +60,10 @@ function countMarks(take) {
   return take.marks.length + (take.marks.length === 1 ? ' mark' : ' marks');
 }
 
+function needsPlacement(mark) {
+  return mark.x === undefined && mark.kind !== 'frame';
+}
+
 function listMarks() {
   $('marks').replaceChildren();
   $('heading').textContent = 'Marks' + (current ? ' · ' + current.marks.length : '');
@@ -69,8 +73,9 @@ function listMarks() {
     return;
   }
   current.marks.forEach((m, i) => {
-    const pending = m.x === undefined;
-    const button = row($('marks'), m.ms, (pending ? current.ready ? 'Place ' : 'Time ' : 'Mark ') + (i + 1));
+    const pending = needsPlacement(m);
+    const label = pending ? (current.ready ? 'Place' : 'Time') : m.kind === 'frame' ? 'Frame' : 'Mark';
+    const button = row($('marks'), m.ms, label + ' ' + (i + 1));
     if (pending) button.onclick = () => place(i);
   });
 }
@@ -288,12 +293,12 @@ $('engine').onchange = () => {
 };
 
 function reviewHint() {
-  const pending = current.marks.some(m => m.x === undefined);
+  const pending = current.marks.some(needsPlacement);
   const model = engineName[saved?.speech?.engine];
   const selected = engineName[$('engine').value];
   $('export').hidden = Boolean(saved?.unreadable && !pending);
   $('export').textContent = pending ? 'Resolve saved times' : current.exported ? 'Export again' : 'Export locally';
-  $('hint').textContent = pending ? 'Choose Place and click the paused picture, or skip a stray time before export.' :
+  $('hint').textContent = pending ? 'Resolve saved times by marking a target, keeping the whole frame or skipping the time.' :
     saved?.unreadable ? 'Retranscribe before exporting.' :
     model && selected !== model ? 'Export uses ' + model + ' text. Retranscribe to use ' + selected + '.' :
     current.exported && saved?.export_current === false ? 'New transcript saved. Export again to include it in a new folder.' :
@@ -303,24 +308,22 @@ function reviewHint() {
 }
 
 let placing = null;
-const skip = document.createElement('button');
-skip.hidden = true;
-skip.textContent = 'Skip this time';
-$('export').before(skip);
-skip.onclick = () => savePosition();
+$('skip').onclick = () => resolveTime('skip');
+$('whole').onclick = () => resolveTime('frame');
 
-async function savePosition(x, y) {
+async function resolveTime(action, x, y) {
   if (busy || !placing || placing.take !== current || capture) return;
-  const {take, index} = placing;
+  const {take, index, sequential} = placing;
   const ms = take.marks[index].ms;
+  let next = -1;
   lock(true);
   error();
   try {
-    const updated = await api(take.id + (x === undefined ? '/skip' : '/place'),
-      JSON.stringify({index, ms, x, y}));
+    const updated = await api(take.id + '/' + action, JSON.stringify({index, ms, x, y}));
     if (current !== take) return;
     current = updated;
     library.selectedOptions[0].text = library.title = title(updated);
+    if (placing && sequential) next = updated.marks.findIndex(needsPlacement);
     if (placing) cancelPlace();
     else reviewHint();
     listMarks();
@@ -329,24 +332,26 @@ async function savePosition(x, y) {
   } catch {
     error('Mark not updated. Reload the recording and try again.');
   } finally { lock(false); }
+  if (next >= 0) place(next, true);
 }
 
 function cancelPlace() {
   if (placing === null) return;
   placing = null;
-  skip.hidden = true;
+  $('whole').hidden = $('skip').hidden = true;
   video.controls = true;
   $('stage').classList.remove('live');
   reviewHint();
 }
 
-function place(index) {
+function place(index, sequential = false) {
   if (busy || capture) return;
   const cancel = placing?.index === index;
   cancelPlace();
   if (cancel) return;
-  placing = {take: current, index};
-  skip.hidden = false;
+  placing = {take: current, index, sequential};
+  $('whole').hidden = $('skip').hidden = false;
+  $('export').hidden = true;
   video.controls = false;
   jump(current.marks[index].ms);
   $('stage').classList.add('live');
@@ -367,7 +372,7 @@ video.onclick = async event => {
       error('Frame changed. Cancel and select Place again.');
       return;
     }
-    await savePosition(x, y);
+    await resolveTime('place', x, y);
   }
 };
 
@@ -472,8 +477,8 @@ async function processMedia(action) {
   if (busy || !saved) return;
   cancelPlace();
   const exporting = action === 'export';
-  const first = current.marks.findIndex(m => m.x === undefined);
-  if (exporting && first >= 0) return place(first);
+  const first = current.marks.findIndex(needsPlacement);
+  if (exporting && first >= 0) return place(first, true);
   error();
   processing = true;
   lock(true);

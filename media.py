@@ -121,8 +121,9 @@ def timestamp(ms):
 
 
 def frame_times(video):
-    pts = run("ffprobe", "-v", "error", "-select_streams", "v:0", "-show_packets",
-              "-show_entries", "packet=pts_time", "-of", "csv=p=0", video)
+    # CSV can append side data such as Matroska BlockAdditional to each PTS.
+    pts = run("ffprobe", "-v", "error", "-select_streams", "v:0",
+              "-show_entries", "packet=pts_time", "-of", "default=nw=1:nk=1", video)
     return sorted(round(float(p) * 1000) for p in pts.splitlines() if p)
 
 
@@ -180,8 +181,9 @@ def write_report(dest, rows, marks, overview, engine="small", requested="small",
                   "Positions are percentages from the left and top. Speech links are approximate.", ""])
     for m in marks:
         ref = f"speech {m['segment']}" if "segment" in m else "no nearby speech"
-        lines.append(f"- [{timestamp(m['ms'])} · Mark {m['id']}]({m['image']}) "
-                     f"at ({m['x']:.1%}, {m['y']:.1%}) · {ref}")
+        location = ("whole frame" if m.get("kind") == "frame" else
+                    f"at ({m['x']:.1%}, {m['y']:.1%})")
+        lines.append(f"- [{timestamp(m['ms'])} · Mark {m['id']}]({m['image']}) {location} · {ref}")
     if overview:
         lines.append(f"- [Midpoint]({overview['image']}) at {timestamp(overview['frame_ms'])}")
     (dest / "walkthrough.md").write_text("\n".join(lines) + "\n")
@@ -298,7 +300,7 @@ def export(folder, marks, requested):
         for mark in marks:
             ms = select_frame(times, mark["ms"])
             mark["frame_ms"] = ms
-            screenshot(video, dest / mark["image"], ms, mark)
+            screenshot(video, dest / mark["image"], ms, None if mark.get("kind") == "frame" else mark)
         if not marks:
             ms = select_frame(times, times[-1] // 2)
             overview = {"image": "overview.jpg", "frame_ms": ms}

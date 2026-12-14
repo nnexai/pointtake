@@ -156,6 +156,26 @@ class LocalServerTests(unittest.TestCase):
             self.request(path + "export", "small")
             self.assertEqual(export.call_args.args[1], result["marks"])
 
+    def test_whole_frame_is_timed_linked_and_unmarked(self):
+        folder, path = self.replay([{"ms": 100}, {"ms": 150, "x": .5, "y": .4}])
+        self.request(path + "frame", '{"index":0,"ms":101}', 400)
+        self.request(path + "frame", '{"index":0,"ms":100,"x":1,"y":1}', 400)
+        self.request(path + "frame", '{"index":1,"ms":150}', 400)
+        self.request(path + "frame", '{"index":0,"ms":100}')
+        self.request(path + "skip", '{"index":0,"ms":100}', 400)
+        self.assertEqual(app.load(folder)["marks"][0], {"ms": 100, "kind": "frame"})
+        row = dict(start_ms=10, end_ms=250, text="Sample", marks=[])
+        with patch.object(media, "transcribe", return_value=([row], "small")), patch.object(
+                media, "frame_times", return_value=[80, 120]), patch.object(media, "screenshot") as shot:
+            self.request(path + "export", '{"engine":"small","revision":"0/0"}')
+            self.assertEqual(shot.call_args_list[0].args[2:], (80, None))
+            self.assertEqual(shot.call_args_list[1].args[3]["x"], .5)
+        timeline = json.loads((folder / "export/timeline.json").read_text())
+        self.assertEqual(timeline["segments"][0]["marks"], [1, 2])
+        self.assertEqual(timeline["marks"][0], dict(ms=100, kind="frame", frame_ms=80,
+                                                     image="mark-001.jpg", id=1, segment=1))
+        self.assertIn("whole frame", (folder / "export/walkthrough.md").read_text())
+
     def test_skip_only_matching_unplaced_time_before_export(self):
         take = json.loads(self.request("/test/new", b""))
         path = "/test/" + take["id"] + "/"

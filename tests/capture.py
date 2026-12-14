@@ -1,4 +1,5 @@
 """Isolated UI check. Only a generated canvas and tone reach MediaRecorder."""
+import json
 import shutil
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -49,7 +50,8 @@ devices.getUserMedia = async () => {
 
 def check(root, page):
     copy_app(root)
-    (root / "ffmpeg").symlink_to(shutil.which("ffmpeg"))
+    for tool in ("ffmpeg", "ffprobe"):
+        (root / tool).symlink_to(shutil.which(tool))
     page.add_init_script(SAMPLE)
     page.set_default_timeout(9000)
     errors = []
@@ -89,32 +91,61 @@ def check(root, page):
             if screen:
                 assert not mini.locator("video").count()
                 mini.click("#saveTime")
+                if source == "monitor":
+                    mini.click("#saveTime")
             else:
                 mini.wait_for_function("document.querySelector('video').readyState >= 2")
                 mini.click("video")
-            page.wait_for_function("current.marks.length === 1")
+            count = 2 if source == "monitor" else 1
+            page.wait_for_function(f"current.marks.length === {count}")
             if source == "window" and not screen:
                 mini.close()
                 page.wait_for_selector("#float:enabled")
                 assert page.evaluate("capture.recorder.state === 'recording'")
                 page.click("#stop")
+            elif source != actual:
+                # The browser's own Stop sharing button ends the selected track.
+                page.evaluate("""() => {
+                  const track = streams.at(-2).getVideoTracks()[0];
+                  track.stop();
+                  track.dispatchEvent(new Event('ended'));
+                }""")
             else:
                 mini.click("#stop")
             page.wait_for_selector("#newTake:enabled")
             assert page.evaluate("streams.every(s => !s.active)") and mini.is_closed()
             expect(page.locator("#status")).to_have_text("Replay")
             assert page.is_hidden("#error")
-            mark, = page.evaluate("current.marks")
+            mark = page.evaluate("current.marks[0]")
             if screen:
                 assert set(mark) == {"ms"}
                 expect(page.locator("#export")).to_have_text("Resolve saved times")
+                page.click("#export")
+                page.click("#whole")
+                if count == 2:
+                    expect(page.locator("#hint")).to_contain_text("place mark 2")
+                    page.click("#skip")
+                expect(page.locator("#export")).to_have_text("Export locally")
+                assert page.evaluate("current.marks") == [dict(mark, kind="frame")]
+                expect(page.locator("#marks button")).to_contain_text("Frame 1")
+                take = root / "library" / page.evaluate("current.id")
             else:
                 assert abs(mark["x"] - .5) < .01 and abs(mark["y"] - .5) < .01
             page.click("#newTake")
             page.wait_for_selector("#record:enabled")
+        # A supplied local transcript lets this check exercise FFmpeg and links
+        # without requiring installed speech models.
+        row = dict(start_ms=0, end_ms=3000, text="Sample", marks=[])
+        (take / "transcript-1.json").write_text(json.dumps(dict(segments=[row], engine="small")))
         page.reload()
         open_latest(page)
         assert page.evaluate("current.surface === 'monitor' && current.marks.length === 1")
+        page.click("#export")
+        page.wait_for_selector("#openExport:visible")
+        report = json.loads((take / "export/timeline.json").read_text())
+        frame, = report["marks"]
+        assert frame["kind"] == "frame" and frame["ms"] == mark["ms"] and frame["segment"] == 1
+        assert (take / "export" / frame["image"]).stat().st_size > 0
         assert not errors, errors
 
 

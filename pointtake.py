@@ -138,7 +138,7 @@ def change(folder, action, body):
     if action == "folder":
         open_local(folder)
     elif (folder / "take.webm").exists():
-        if action in ("place", "skip") and not media.versions(folder)[1]:
+        if action in ("place", "frame", "skip") and not media.versions(folder)[1]:
             placement = json.loads(body)
             if not isinstance(placement, dict):
                 raise ValueError
@@ -151,6 +151,8 @@ def change(folder, action, body):
                 raise ValueError
             if action == "skip":
                 marks.pop(index)
+            elif action == "frame":
+                marks[index] = dict(placement, kind="frame")
             else:
                 marks[index] = placement
             save(folder, data)
@@ -266,7 +268,7 @@ class Handler(BaseHTTPRequestHandler):
                     media.recognize(folder, requested)
                 else:
                     marks = load(folder)["marks"]
-                    if any("x" not in m for m in marks):
+                    if any("x" not in m and m.get("kind") != "frame" for m in marks):
                         raise ValueError
                     media.export(folder, marks, requested)
                 result = describe(folder)
@@ -349,7 +351,7 @@ class Handler(BaseHTTPRequestHandler):
                 pointer.resize(match[1], json.loads(body))
                 return self.reply({})
             match = re.fullmatch(
-                f"({ID})/(chunk|mark|place|skip|finish|release|transcribe|export|open|folder|original|open-export|trash|restore)", path)
+                f"({ID})/(chunk|mark|place|frame|skip|finish|release|transcribe|export|open|folder|original|open-export|trash|restore)", path)
             if match:
                 folder = ROOT / match[1]
                 action = match[2]

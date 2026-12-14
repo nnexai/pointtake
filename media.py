@@ -1,10 +1,13 @@
 """Local processing. All times in the public files are milliseconds."""
 import bisect
+import ctypes
 import hashlib
 import html
 import json
 import os
+import re
 import subprocess
+import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -60,13 +63,32 @@ def verify_turbo(path):
         raise ValueError("Turbo checksum mismatch")
 
 
+def validate(rows):
+    if not isinstance(rows, list):
+        raise ValueError
+    last = 0
+    for row in rows:
+        if (not isinstance(row, dict) or type(row.get("start_ms")) is not int
+                or type(row.get("end_ms")) is not int
+                or not last <= row["start_ms"] <= row["end_ms"] < 2**53
+                or not isinstance(row.get("text"), str) or not row["text"].strip()
+                or row.get("marks") != []):
+            raise ValueError
+        row["text"].encode("utf-8")
+        last = row["start_ms"]
+    return rows
+
+
 def whisper(wav, temp, model):
     run(APP / "whisper-cli", "-m", model, "-l", "auto",
         "-ml", "56", "-sow", "-oj", "-of", temp / "speech", "-f", wav)
     raw = json.loads((temp / "speech.json").read_text())
-    return [{"start_ms": row["offsets"]["from"], "end_ms": row["offsets"]["to"],
+    if not isinstance(raw["transcription"], list):
+        raise ValueError
+    rows = [{"start_ms": row["offsets"]["from"], "end_ms": row["offsets"]["to"],
              "text": row["text"].strip(), "marks": []}
-            for row in raw["transcription"] if row["text"].strip()]
+            for row in raw["transcription"]]
+    return validate(rows)
 
 
 def transcribe(video, temp, engine):
@@ -81,15 +103,16 @@ def transcribe(video, temp, engine):
         if engine == "parakeet":
             root = parakeet_root()
             rows = json.loads(run(root / "env/bin/python", "-I", root / "parakeet.py", wav))
-            if isinstance(rows, list) and all(
-                    isinstance(r, dict) and isinstance(r.get("text"), str)
-                    and type(r.get("start_ms")) is int and type(r.get("end_ms")) is int
-                    and 0 <= r["start_ms"] <= r["end_ms"] and r.get("marks") == []
-                    for r in rows):
-                return rows, engine
+            return validate(rows), engine
     except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError, AttributeError):
         pass  # The report identifies the fallback engine if an optional model fails.
-    return whisper(wav, temp, APP / "ggml-small.bin"), "small"
+    try:
+        # Never read partial Turbo output if the fallback produces no file.
+        if engine == "turbo":
+            (temp / "speech.json").unlink(missing_ok=True)
+        return whisper(wav, temp, APP / "ggml-small.bin"), "small"
+    except (KeyError, TypeError, AttributeError) as exc:
+        raise ValueError from exc
 
 
 def timestamp(ms):
@@ -142,9 +165,9 @@ def link_marks(rows, marks):
                 mark["segment"] = index + 1
 
 
-def write_report(dest, rows, marks, overview, engine="small", requested="small"):
+def write_report(dest, rows, marks, overview, engine="small", requested="small", transcript_version=0):
     report = {"segments": rows, "marks": marks, "overview": overview,
-              "engine": engine, "requested_engine": requested}
+              "engine": engine, "requested_engine": requested, "transcript_version": transcript_version}
     (dest / "timeline.json").write_text(json.dumps(report, indent=2, ensure_ascii=False))
     lines = ["# Walkthrough", "", "## Speech", ""]
     for i, row in enumerate(rows, 1):
@@ -164,11 +187,109 @@ def write_report(dest, rows, marks, overview, engine="small", requested="small")
     (dest / "walkthrough.md").write_text("\n".join(lines) + "\n")
 
 
+def rename_new(source, target):
+    # Path.rename can silently replace an empty directory. Require an exclusive
+    # rename even if another program creates the destination during the move.
+    libc = ctypes.CDLL(None, use_errno=True)
+    src, dst = os.fsencode(source), os.fsencode(target)
+    if sys.platform == "darwin" and hasattr(libc, "renamex_np"):
+        result = libc.renamex_np(src, dst, 4)  # RENAME_EXCL
+    elif sys.platform.startswith("linux") and hasattr(libc, "renameat2"):
+        result = libc.renameat2(-100, src, -100, dst, 1)  # AT_FDCWD, RENAME_NOREPLACE
+    else:
+        raise OSError
+    if result:
+        raise OSError(ctypes.get_errno(), "Cannot move recording")
+
+
+def versions(folder):
+    transcript = exported = 0
+    for entry in folder.iterdir():
+        if entry.is_symlink():
+            continue
+        match = re.fullmatch(r"transcript-([1-9][0-9]*)[.]json", entry.name)
+        if match and entry.is_file():
+            transcript = max(transcript, int(match[1]))
+        match = re.fullmatch(r"export(?:-([1-9][0-9]*))?", entry.name)
+        if match and match[1] != "1" and entry.is_dir():
+            exported = max(exported, int(match[1] or 1))
+    return transcript, exported
+
+
+def export_name(number):
+    return "export" if number == 1 else f"export-{number}"
+
+
+def saved(folder):
+    version, exported = versions(folder)
+    state = {"revision": f"{version}/{exported}", "latest": export_name(exported) if exported else None,
+             "speech": None}
+    if not version and not exported:
+        return state
+    # Legacy reports are read in place. Discard old links before any relinking.
+    path = (folder / f"transcript-{version}.json" if version else
+            folder / state["latest"] / "timeline.json")
+    try:
+        if path.is_symlink():
+            raise ValueError
+        data = json.loads(path.read_text())
+        rows = data["segments"]
+        if not isinstance(rows, list):
+            raise ValueError
+        for row in rows:
+            row["marks"] = []
+        state["speech"] = {"segments": validate(rows), "engine": data.get("engine"),
+                           "requested_engine": data.get("requested_engine")}
+    except (FileNotFoundError, ValueError, KeyError, TypeError):
+        state["unreadable"] = True
+    if exported and state["speech"]:
+        state["export_current"] = not version
+        if version:
+            # An earlier export is an independent snapshot. Its absence or
+            # damage must never prevent access to a good standalone transcript.
+            timeline = folder / state["latest"] / "timeline.json"
+            try:
+                if not timeline.is_symlink():
+                    report = json.loads(timeline.read_text())
+                    # A missing standalone file can cause its number to be reused.
+                    # Compare speech too, ignoring links added during export.
+                    if report.get("transcript_version") == version:
+                        for row in report["segments"]:
+                            row["marks"] = []
+                        state["export_current"] = all(
+                            report.get(key) == value for key, value in state["speech"].items())
+            except (OSError, ValueError, AttributeError, KeyError, TypeError):
+                pass
+    return state
+
+
+def recognize(folder, requested):
+    version, _ = versions(folder)
+    with TemporaryDirectory(dir=folder) as tmp:
+        temp = Path(tmp)
+        rows, engine = transcribe(folder / "take.webm", temp, requested)
+        validate(rows)
+        if engine not in (requested, "small"):
+            raise ValueError
+        if not rows and (saved(folder)["speech"] or {}).get("segments"):
+            raise ValueError("No replacement speech")
+        speech = dict(segments=rows, engine=engine, requested_engine=requested)
+        path = temp / "transcript.json"
+        path.write_text(json.dumps(speech, ensure_ascii=False))
+        # Publish only a complete new version, never replace an existing file.
+        rename_new(path, folder / f"transcript-{version + 1}.json")
+        return speech
+
+
 def export(folder, marks, requested):
+    state = saved(folder)
+    if state.get("unreadable"):
+        raise ValueError
+    speech = state["speech"] or recognize(folder, requested)
+    rows = speech["segments"]
     video = folder / "take.webm"
     with TemporaryDirectory(dir=folder) as tmp:
         temp = Path(tmp)
-        rows, engine = transcribe(video, temp, requested)
         times = frame_times(video)
         dest = temp / "export"
         dest.mkdir()
@@ -182,5 +303,7 @@ def export(folder, marks, requested):
             ms = select_frame(times, times[-1] // 2)
             overview = {"image": "overview.jpg", "frame_ms": ms}
             screenshot(video, dest / overview["image"], ms, None)
-        write_report(dest, rows, marks, overview, engine, requested)
-        dest.rename(folder / "export")
+        version, exported = versions(folder)
+        write_report(dest, rows, marks, overview, speech["engine"], speech["requested_engine"], version)
+        target = folder / export_name(exported + 1)
+        rename_new(dest, target)

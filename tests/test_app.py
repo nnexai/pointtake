@@ -179,6 +179,122 @@ class LocalServerTests(unittest.TestCase):
             self.request(path, b"parakeet")
             export.assert_called_once()
 
+    def replay(self, marks):
+        folder = self.root / ("a" * 32)
+        folder.mkdir()
+        (folder / "take.webm").touch()
+        app.save(folder, {"created": 1, "marks": marks})
+        return folder, "/test/" + folder.name + "/"
+
+    def test_speech_independent_of_pending_marks_and_stale_clients(self):
+        folder, path = self.replay([{"ms": 100}])
+        request = json.dumps(dict(engine="small", revision="0/0"))
+        row = dict(start_ms=10, end_ms=200, text="Sample", marks=[])
+        with patch.object(media, "transcribe", return_value=([row], "small")) as recognize:
+            with app.PROCESSING:
+                self.request(path + "transcribe", request, 409)
+            with app.LOCKS[folder]:
+                self.request(path + "transcribe", request, 409)
+                self.request(path + "trash", "", 409)
+            self.request(path + "transcribe", request)
+            self.request(path + "transcribe", request, 412)
+            self.request(path + "export", request, 412)
+            recognize.assert_called_once()
+        self.assertFalse((folder / "export").exists())
+        result = json.loads(self.request(path + "transcript"))
+        self.assertEqual(result["speech"]["segments"], [row])
+        self.assertEqual(result["revision"], "1/0")
+        self.assertTrue(app.describe(folder)["transcribed"])
+        self.request(path + "export", json.dumps(dict(engine="small", revision="1/0")), 400)
+        self.request(path + "trash", "")
+        self.request(path + "restore", "")
+        self.assertEqual(json.loads(self.request(path + "transcript")), result)
+
+    def test_retranscribing_keeps_export_snapshot_distinct(self):
+        folder, path = self.replay([])
+        row = dict(start_ms=5, end_ms=250, text="Sample", marks=[])
+        with patch.object(media, "transcribe", return_value=([row], "small")), patch.object(
+                media, "frame_times", return_value=[80]), patch.object(media, "screenshot"):
+            self.request(path + "export", '{"engine":"small","revision":"0/0"}')
+            self.assertTrue(media.saved(folder)["export_current"])
+            timeline = folder / "export/timeline.json"
+            first = timeline.read_bytes()
+            self.request(path + "transcribe", '{"engine":"small","revision":"1/1"}')
+            self.assertFalse(media.saved(folder)["export_current"])
+            self.request(path + "export", '{"engine":"small","revision":"2/1"}')
+            self.assertTrue(media.saved(folder)["export_current"])
+            self.assertEqual(timeline.read_bytes(), first)
+            latest = folder / "export-2/timeline.json"
+            self.assertEqual(json.loads(latest.read_text())["transcript_version"], 2)
+            latest.write_text("invalid")
+            self.assertEqual(media.saved(folder)["speech"]["segments"], [row])
+
+    def test_reused_transcript_number_does_not_imply_matching_export(self):
+        folder, _ = self.replay([])
+        row = dict(start_ms=5, end_ms=250, text="Sample", marks=[])
+        with patch.object(media, "transcribe", return_value=([row], "small")), patch.object(
+                media, "frame_times", return_value=[80]), patch.object(media, "screenshot"):
+            media.export(folder, [dict(ms=100, x=0.5, y=0.5)], "small")
+        timeline = folder / "export/timeline.json"
+        original = timeline.read_bytes()
+        self.assertEqual(json.loads(original)["segments"][0]["marks"], [1])
+        self.assertTrue(media.saved(folder)["export_current"])
+        (folder / "transcript-1.json").unlink()
+        self.assertTrue(media.saved(folder)["export_current"])
+        with patch.object(media, "transcribe", return_value=([dict(row, text="Changed", marks=[])], "small")):
+            media.recognize(folder, "small")
+        self.assertFalse(media.saved(folder)["export_current"])
+        self.assertEqual(timeline.read_bytes(), original)
+
+    def test_bad_output_does_not_replace_good_text(self):
+        folder, path = self.replay([])
+        row = dict(start_ms=10, end_ms=200, text="Sample", marks=[])
+        with patch.object(media, "transcribe", return_value=([row], "small")):
+            media.recognize(folder, "small")
+        original = self.request(path + "transcript")
+        for bad in ([], [{}], [dict(row, text=" ")], [dict(row, text=42)],
+                    [dict(row, start_ms=True)], [dict(row, end_ms=0)],
+                    [row, dict(row, start_ms=1)], [dict(row, marks=[2])]):
+            with patch.object(media, "transcribe", return_value=(bad, "small")):
+                self.request(path + "transcribe", '{"engine":"small","revision":"1/0"}', 400)
+            self.assertEqual(self.request(path + "transcript"), original)
+        self.assertEqual(media.versions(folder), (1, 0))
+
+    def test_legacy_relink_and_numbered_exports(self):
+        folder, path = self.replay([dict(ms=100, x=0.5, y=0.5)])
+        legacy = folder / "export"
+        legacy.mkdir()
+        row = dict(start_ms=10, end_ms=200, text="Sample", marks=[7])
+        timeline = legacy / "timeline.json"
+        timeline.write_text(json.dumps(dict(segments=[row], engine="small", requested_engine="turbo")))
+        original = timeline.read_bytes()
+        self.assertTrue(media.saved(folder)["export_current"])
+        with patch.object(media, "transcribe") as recognize, patch.object(
+                media, "frame_times", return_value=[80]), patch.object(media, "screenshot") as frame:
+            self.request(path + "export", '{"engine":"parakeet","revision":"0/1"}')
+            recognize.assert_not_called()
+            frame.assert_called_once()
+            self.request(path + "export", '{"engine":"parakeet","revision":"0/1"}', 412)
+        result = json.loads((folder / "export-2/timeline.json").read_text())
+        self.assertEqual(result["segments"], [dict(row, marks=[1])])
+        self.assertEqual(result["marks"][0]["frame_ms"], 80)
+        self.assertEqual((result["engine"], result["requested_engine"]), ("small", "turbo"))
+        self.assertEqual(timeline.read_bytes(), original)
+        with patch.object(app, "open_local") as opened:
+            self.request(path + "open-export", "")
+            opened.assert_called_once_with(folder / "export-2")
+
+    def test_export_retry_after_frame_failure_reuses_even_silence(self):
+        folder, path = self.replay([])
+        with patch.object(media, "transcribe", return_value=([], "small")) as recognize, patch.object(
+                media, "frame_times", return_value=[80]), patch.object(
+                media, "screenshot", side_effect=[OSError(), None]):
+            self.request(path + "export", '{"engine":"small","revision":"0/0"}', 500)
+            self.assertEqual(media.versions(folder), (1, 0))
+            self.request(path + "export", '{"engine":"turbo","revision":"1/0"}')
+            recognize.assert_called_once()
+        self.assertEqual(media.versions(folder), (1, 1))
+
     def test_move_whole_folder_and_restore_without_overwrite(self):
         take = json.loads(self.request("/test/new", "record"))
         path = "/test/" + take["id"] + "/"

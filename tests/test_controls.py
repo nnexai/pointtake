@@ -47,17 +47,21 @@ class ControlTests(unittest.TestCase):
         panel.channel = Mock()
         panel.state = "original"
         panel.check = Mock(return_value=(panel.state, None))
-        panel.cancel_box = Mock(return_value=False)
+        panel.canvas.get_width.return_value = 1280
+        panel.canvas.get_height.return_value = 800
+        panel.guide_top = True
+        panel.tab = False
+        panel.error = None
+        panel.restart_timer = Mock()
         panel.close = Mock()
         panel.rect = panel.flash = None
         return panel
 
-    def test_align_then_click_timestamps_press_not_arming_or_release(self):
+    def test_draw_then_click_timestamps_press_not_arming_or_release(self):
         panel = self.panel()
         gesture = Mock()
         gesture.get_current_button.return_value = 1
-        with patch.object(controls, "cairo", create=True), patch.object(controls.time, "time",
-                                                                       side_effect=[2, 5, 5.4]):
+        with patch.object(controls.time, "time", side_effect=[2, 5, 5.4]):
             panel.begin(gesture, 16, 160)
             panel.end(gesture, 960, 624)
             panel.channel.send.assert_not_called()
@@ -79,6 +83,56 @@ class ControlTests(unittest.TestCase):
             panel.end(gesture, dx, 0)
             panel.channel.send.assert_not_called()
             panel.close.assert_called_once()
+
+    def test_guide_actions_do_not_mark_even_over_a_shared_display(self):
+        panel = self.panel()
+        panel.rect = (0, 0, 1280, 800)
+        gesture = Mock()
+        gesture.get_current_button.return_value = 1
+
+        def press(name):
+            banner, buttons = panel.guide(1280, 800)
+            x, y, w, h = buttons.get(name, banner)
+            panel.begin(gesture, x + (20 if name == "guide" else w / 2), y + h / 2)
+            panel.end(gesture, 0, 0)
+
+        press("guide")
+        press("Move guide")
+        self.assertFalse(panel.guide_top)
+        self.assertIsNotNone(panel.rect)
+        press("Redraw area")
+        self.assertIsNone(panel.rect)
+        self.assertNotIn("Redraw area", panel.guide(1280, 800)[1])
+        panel.begin(gesture, 16, 160)
+        panel.end(gesture, 10, 10)
+        self.assertIn("again", panel.guidance()[0])
+        panel.begin(gesture, 16, 160)
+        panel.end(gesture, 960, 624)
+        self.assertIn("Click the target", panel.guidance()[0])
+        self.assertEqual(panel.mapping, (panel.state, (16, 160, 960, 624)))
+        press("Cancel")
+        panel.close.assert_called_once_with()
+        panel.channel.send.assert_not_called()
+
+    def test_missed_target_keeps_overlay_for_correction(self):
+        panel = self.panel()
+        panel.rect = (16, 160, 960, 624)
+        gesture = Mock()
+        gesture.get_current_button.return_value = 1
+        panel.begin(gesture, 1050, 320)
+        panel.end(gesture, 0, 0)
+        panel.close.assert_not_called()
+        panel.channel.send.assert_not_called()
+        self.assertIn("inside", panel.guidance()[0])
+        panel.begin(gesture, 496, 472)
+        panel.end(gesture, 0, 0)
+        panel.channel.send.assert_called_once()
+
+    def test_guidance_distinguishes_page_and_window(self):
+        panel = self.panel()
+        self.assertIn("entire shared picture", panel.guidance()[0])
+        panel.tab = True
+        self.assertIn("excluding the toolbar", panel.guidance()[0])
 
     def test_panel_follows_recorder_theme(self):
         channel = Mock()

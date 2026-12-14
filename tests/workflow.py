@@ -295,11 +295,12 @@ def run(root, count):
             assert ui.evaluate(
                 "streams[0].getVideoTracks()[0].getSettings().displaySurface==='browser'"
             )
-            bounds = ui.evaluate("""() => {
+            measure = """() => {
               let v=document.querySelector('video'),b=v.getBoundingClientRect()
               const w=Math.min(b.width,b.height*v.videoWidth/v.videoHeight)
               return [b.x+(b.width-w)/2,b.y+b.height/2,w]
-            }""")
+            }"""
+            bounds = ui.evaluate(measure)
             if shortcut:
                 page.evaluate("() => { window.hits=0; document.onclick=()=>hits++; }")
                 page.bring_to_front()
@@ -333,6 +334,7 @@ def run(root, count):
             ui.click("#stop")
             ui.wait_for_selector("#folder:visible")
             if shortcut:
+                ui.wait_for_selector("#export:visible")
                 assert ui.inner_text("#export") == "Resolve saved times"
             clicks = ui.evaluate("clicks")
             assert ui.evaluate("streams.every(s=>!s.active)")
@@ -352,6 +354,7 @@ def run(root, count):
                     ui.locator("#marks button").nth(i).click()
                     wait_for(ui, 'video.paused && !video.seeking && video.readyState>=2 && !video.controls')
                     assert not ui.locator(".pin").count()
+                    bounds = ui.evaluate(measure)
                     ui.mouse.click(bounds[0] + bounds[2] * (240 + 400 * (i % 3)) / 1280, bounds[1])
                     wait_for(ui, 'video.controls && document.querySelector(".pin")')
             ui.wait_for_selector("#export:visible")

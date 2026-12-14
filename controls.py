@@ -12,14 +12,14 @@ def rectangle(start, end, frame):
     w, h = abs(u - x), abs(v - y)
     fw, fh = frame
     if min(w, h) < 40 or abs(w * fh - h * fw) > 8 * max(fw, fh):
-        raise pointer.Refused("Shape differs from recording. Align all edges.")
+        raise pointer.Refused("Shape differs. Drag the full area again.")
     return min(x, u), min(y, v), w, h
 
 
 def position(rect, x, y):
     left, top, w, h = rect
     if not (left <= x < left + w and top <= y < top + h):
-        raise pointer.Refused("Outside border. Align again.")
+        raise pointer.Refused("Click inside the border or redraw.")
     return (x - left) / w, (y - top) / h
 
 
@@ -67,6 +67,7 @@ class Panel:
         self.mapping = self.surface = self.flash = None
         self.timer = self.clear = None
         self.win = layer(monitor)
+        self.win.set_resizable(False)
         Layer.set_anchor(self.win, Layer.Edge.RIGHT, True)
         Layer.set_margin(self.win, Layer.Edge.RIGHT, 14)
         self.bottom = False
@@ -74,9 +75,9 @@ class Panel:
         box = Gtk.Box(spacing=5)
         box.add_css_class("panel")
         self.win.set_child(box)
-        self.label = Gtk.Label(label="● REC")
+        self.label = Gtk.Label(label="● REC", hexpand=True, xalign=1)
         box.append(self.label)
-        for text, callback in [("Mark", self.arm), ("Align", lambda: self.arm(True)), ("↕", self.move)]:
+        for text, callback in [("Mark", self.arm), ("↕", self.move)]:
             button = Gtk.Button(label=text)
             button.connect("clicked", lambda _, fn=callback: fn())
             if text == "Mark":
@@ -120,7 +121,7 @@ class Panel:
             self.mapping = None
         return state, bounds
 
-    def arm(self, align=False):
+    def arm(self):
         if self.surface:
             self.close()
         try:
@@ -131,7 +132,9 @@ class Panel:
         except (OSError, KeyError, TypeError, ValueError):
             self.status("Check niri and active share")
             return
-        self.rect = None if align else (self.mapping[1] if self.mapping else auto)
+        self.rect = self.mapping[1] if self.mapping else auto
+        self.guide_top = self.bottom
+        self.error = None
         self.drag = self.flash = None
         self.confirmed = False
         self.surface = layer(self.monitor)
@@ -149,20 +152,26 @@ class Panel:
         self.canvas.add_controller(gesture)
         self.win.set_visible(False)
         self.surface.present()
+        self.restart_timer()
+
+    def restart_timer(self):
+        if self.timer:
+            GLib.source_remove(self.timer)
         self.timer = GLib.timeout_add_seconds(15, self.expire)
 
     def expire(self):
         self.timer = None
-        self.close("Timed out. Press Mark again.")
+        self.close("Check Marks. Save unconfirmed." if self.flash else "Timed out. Press Mark again.")
         return False
 
     def begin(self, gesture, x, y):
         self.at = time.time() * 1000
         self.button = gesture.get_current_button()
         self.start = (x, y)
+        self.action = self.hit(x, y)
 
     def update(self, gesture, dx, dy):
-        if not self.rect:
+        if not self.rect and not self.action and self.button == 1:
             self.drag = (self.start, (self.start[0] + dx, self.start[1] + dy))
             self.canvas.queue_draw()
 
@@ -170,25 +179,51 @@ class Panel:
         if not self.surface or self.flash:
             return
         x, y = self.start
-        if self.button != 1 or self.cancel_box(x, y):
+        if self.button != 1:
             self.close()
+            return
+        if self.action:
+            if self.hit(x + dx, y + dy) != self.action:
+                return
+            if self.action == "Cancel":
+                self.close()
+                return
+            if self.action == "Move guide":
+                self.guide_top = not self.guide_top
+            elif self.action == "Redraw area":
+                self.rect = self.mapping = self.error = None
+            self.restart_timer()
+            self.canvas.queue_draw()
             return
         try:
             state, _ = self.check()
             if state != self.state:
-                raise pointer.Refused("Window changed. Align again.")
+                raise pointer.Refused("Window changed. Press Mark again.")
             if not self.rect:
-                self.rect = rectangle(self.start, (x + dx, y + dy), self.frame)
-                self.mapping = state, self.rect
                 self.drag = None
+                try:
+                    self.rect = rectangle(self.start, (x + dx, y + dy), self.frame)
+                except pointer.Refused as exc:
+                    self.error = str(exc)
+                else:
+                    self.mapping = state, self.rect
+                    self.error = None
+                self.restart_timer()
                 self.canvas.queue_draw()
                 return
             if max(abs(dx), abs(dy)) > 6 or time.time() * 1000 - self.at > 1000:
                 raise pointer.Refused("Click once inside the border.")
-            u, v = position(self.rect, x, y)
+            try:
+                u, v = position(self.rect, x, y)
+            except pointer.Refused as exc:
+                self.error = str(exc)
+                self.restart_timer()
+                self.canvas.queue_draw()
+                return
             self.flash = x, y
-            self.surface.get_surface().set_input_region(cairo.Region())
-            self.surface.get_display().flush()
+            # Swallow a second click while waiting for the recorder and showing the ring.
+            self.restart_timer()
+            self.canvas.queue_draw()
             self.channel.send(json.dumps(dict(at=self.at, x=u, y=v, frame=self.frame,
                                               output=self.monitor.get_connector())).encode())
         except pointer.Refused as exc:
@@ -212,9 +247,32 @@ class Panel:
         self.close("Mark saved")
         return False
 
-    def cancel_box(self, x, y):
-        top = 12 if self.bottom else self.canvas.get_height() - 52
-        return self.canvas.get_width() / 2 + 150 <= x <= self.canvas.get_width() / 2 + 225 and top <= y <= top + 40
+    def guide(self, width, height):
+        left = (width - 640) / 2
+        top = 12 if self.guide_top else height - 76
+        buttons = [("Cancel", 82), ("Move guide", 106)]
+        if self.rect:
+            buttons.append(("Redraw area", 118))
+        right = left + 636
+        boxes = {}
+        for label, size in buttons:
+            right -= size + 6
+            boxes[label] = (right, top + 12, size, 40)
+        return (left, top, 640, 64), boxes
+
+    def hit(self, x, y):
+        banner, buttons = self.guide(self.canvas.get_width(), self.canvas.get_height())
+        for label, (left, top, w, h) in [*buttons.items(), ("guide", banner)]:
+            if left <= x < left + w and top <= y < top + h:
+                return label
+        return None
+
+    def guidance(self):
+        if self.rect:
+            return self.error or "Click the target to save a mark", "Wrong border? Choose Redraw area."
+        instruction = ("Drag around the page, excluding the toolbar" if self.tab
+                       else "Drag around the entire shared picture")
+        return self.error or instruction, "These edges help place marks in the recording."
 
     def draw(self, area, ctx, width, height):
         ctx.set_source_rgba(0, 0, 0, .004 if self.flash else .15)
@@ -238,20 +296,34 @@ class Panel:
             ctx.set_source_rgb(1, .8, .15)
             ctx.rectangle(x, y, w, h)
             ctx.stroke()
-        message = ("Check border, then click the target" if self.rect else
-                   "Drag around tab content (exclude toolbar)" if self.tab else
-                   "Drag around the entire shared picture")
-        ctx.set_source_rgb(.05, .15, .16)
-        top = 12 if self.bottom else height - 52
-        ctx.rectangle(width / 2 - 225, top, 450, 40)
-        ctx.fill()
-        ctx.set_font_size(15)
-        ctx.set_source_rgb(1, 1, 1)
-        ctx.move_to(width / 2 - 212, top + 25)
-        ctx.show_text(message)
-        ctx.set_source_rgb(1, .8, .15)
-        ctx.move_to(width / 2 + 158, top + 25)
-        ctx.show_text("Cancel")
+        if self.drag:
+            return
+        banner, buttons = self.guide(width, height)
+        light = self.win.has_css_class("light")
+        dark, pale = (.06, .17, .19), (.96, .97, .96)
+        ink, paper = (dark, pale) if light else (pale, dark)
+        ctx.set_source_rgb(*paper)
+        ctx.rectangle(*banner)
+        ctx.fill_preserve()
+        ctx.set_line_width(1)
+        ctx.set_source_rgb(*ink)
+        ctx.stroke()
+        left, top, _, _ = banner
+        for i, line in enumerate(self.guidance()):
+            ctx.select_font_face("sans", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_NORMAL if i
+                                 else cairo.FONT_WEIGHT_BOLD)
+            ctx.set_font_size(14 if i else 16)
+            accent = (.05, .34, .31) if light else (1, .81, .26)
+            ctx.set_source_rgb(*(ink if i else accent))
+            ctx.move_to(left + 14, top + 26 + i * 22)
+            ctx.show_text(line)
+        for label, box in buttons.items():
+            x, y, w, h = box
+            ctx.set_source_rgb(*ink)
+            ctx.rectangle(*box)
+            ctx.stroke()
+            ctx.move_to(x + (w - ctx.text_extents(label).x_advance) / 2, y + 25)
+            ctx.show_text(label)
 
 
 def main():
@@ -302,7 +374,7 @@ def main():
                 frame = update["frame"]
                 for panel in panels:
                     panel.frame, panel.mapping = frame, None
-                    panel.close("Size changed. Align again.")
+                    panel.close("Size changed. Press Mark again.")
             else:
                 for panel in panels:
                     if panel.monitor.get_connector() == update["output"]:

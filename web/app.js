@@ -8,7 +8,7 @@ if (location.hash) {
   history.replaceState(null, '', '/');
 }
 const base = '/' + sessionStorage.token + '/';
-let takes = [], current, capture, busy = false;
+let takes = [], current, capture, saved, processing = false, busy = false;
 
 async function api(path, body) {
   const res = await fetch(base + path, body === undefined ? {} : {method: 'POST', body});
@@ -23,7 +23,7 @@ function error(text = '') {
 
 function lock(value) {
   busy = value;
-  for (const id of ['record', 'library', 'recover', 'export', 'engine', 'folder', 'original', 'openExport', 'trash', 'remove', 'undo', 'copyPath']) $(id).disabled = busy;
+  for (const id of ['record', 'library', 'recover', 'transcribe', 'export', 'engine', 'folder', 'original', 'openExport', 'trash', 'remove', 'undo', 'copyPath']) $(id).disabled = busy;
   library.disabled = busy || !takes.length;
 }
 
@@ -46,7 +46,7 @@ function row(parent, ms, label) {
   stamp.textContent = time(ms);
   button.append(stamp, label);
   button.disabled = !current.ready;
-  button.onclick = () => { if (!busy) { cancelPlace(); jump(ms); } };
+  button.onclick = () => { if (!busy || processing) { cancelPlace(); jump(ms); } };
   parent.append(button);
   return button;
 }
@@ -56,7 +56,7 @@ function listMarks() {
   $('heading').textContent = 'Marks' + (current ? ' · ' + current.marks.length : '');
   if (!current?.marks.length) {
     $('marks').textContent = current?.ready ? 'No marks in this recording.' :
-      'Click the live picture to select a screenshot for export.';
+      'Click a target in the live preview to mark it for export.';
     return;
   }
   current.marks.forEach((m, i) => {
@@ -123,6 +123,7 @@ new ResizeObserver(refresh).observe(video);
 function reset(take) {
   cancelPlace();
   current = take;
+  saved = null;
   video.pause();
   video.srcObject = null;
   video.removeAttribute('src');
@@ -139,7 +140,7 @@ function reset(take) {
 }
 
 function title(t) {
-  const state = t.active ? 'Recording' : !t.ready ? 'Interrupted' : t.exported ? 'Exported' : '';
+  const state = t.active ? 'Recording' : !t.ready ? 'Interrupted' : t.exported ? 'Exported' : t.transcribed ? 'Transcribed' : '';
   const date = new Date(t.created).toLocaleString(undefined, {dateStyle: 'medium', timeStyle: 'medium'});
   return [date, t.marks.length + (t.marks.length === 1 ? ' mark' : ' marks'),
     (t.size / 1e6).toFixed(2) + ' MB', state, t.id.slice(0, 6)].filter(Boolean).join(' · ');
@@ -181,26 +182,12 @@ async function libraryView(id) {
     video.controls = true;
     video.src = base + take.id + '/take.webm';
     video.hidden = false;
-    $('openExport').hidden = !take.exported;
-    reviewHint();
-    if (!take.exported) {
-      const models = await api('engines');
-      const select = $('engine');
-      const previous = select.value;
-      select.replaceChildren(...Object.entries(models.choices).map(([key, label]) => new Option(label, key)));
-      select.value = models.choices[previous] ? previous : models.default;
-      $('model').hidden = select.length < 2;
-    } else {
-      const {segments, engine, requested_engine: requested} = await api(take.id + '/export/timeline.json');
-      $('speech').replaceChildren();
-      for (const s of segments) row($('speech'), s.start_ms, s.text);
-      if (!segments.length) $('speech').textContent = 'No speech detected.';
-      $('transcript').hidden = false;
-      const name = {small: 'Whisper small', turbo: 'Whisper Turbo', parakeet: 'Parakeet v3'};
-      $('hint').textContent = engine && requested && requested !== engine
-        ? name[requested] + ' failed. Export saved with ' + name[engine] + '.'
-        : 'Export saved locally' + (name[engine] ? ' with ' + name[engine] : '') + '.';
-    }
+    const models = await api('engines');
+    const select = $('engine');
+    const previous = select.value;
+    select.replaceChildren(...Object.entries(models.choices).map(([key, label]) => new Option(label, key)));
+    select.value = models.choices[previous] ? previous : models.default;
+    await loadSpeech(true);
   } catch {
     error('Cannot load the local library. Relaunch Pointtake.');
   } finally { lock(false); }
@@ -242,11 +229,12 @@ showBinding();
 
 function markHint(c) {
   const advice = c.panel === false ? 'Floating Mark unavailable. Check Wayland and GTK4 Layer Shell.' :
-    c.panel ? 'Use floating Mark over the app. Drag around ' +
-      (c.tab ? 'the visible tab content' : 'the shared picture') + ' if asked, then click the target.' :
+    c.panel ? 'Click Mark over the shared app. If asked, drag around ' +
+      (c.tab ? 'the page without browser controls' : 'the entire shared picture') +
+      ' so marks land accurately. Check the border, then click your target. Wait for Mark saved.' :
       'Starting floating Mark…';
   $('hint').textContent = advice + (c.mode === 'display' ? ' Display capture includes feedback.' : '') +
-    (c.resized ? ' Size changed. Align again.' : '') + ' Or click the preview.';
+    (c.panel && c.resized ? ' If the border is wrong, choose Redraw area.' : '') + ' Or click the preview.';
 }
 
 async function listen(c, idle) {
@@ -321,12 +309,70 @@ async function listen(c, idle) {
   }
 }
 
+const engineName = {small: 'Whisper small', turbo: 'Whisper Turbo', parakeet: 'Parakeet v3'};
+
+async function loadSpeech(opening = false) {
+  saved = await api(current.id + '/transcript');
+  const {speech, latest, unreadable} = saved;
+  current.exported = Boolean(latest);
+  current.transcribed = Boolean(speech);
+  library.selectedOptions[0].text = library.title = title(current);
+  $('model').hidden = false;
+  $('openExport').hidden = !latest;
+  $('exportLabel').textContent = latest && latest !== 'export' ? 'Open latest · ' + latest : 'Open export folder';
+  $('transcribe').textContent = speech || unreadable ? 'Retranscribe' : 'Transcribe';
+  $('viewText').hidden = $('transcript').hidden = !speech;
+  $('speech').replaceChildren();
+  $('saved').textContent = unreadable ? 'Cannot read saved speech. Retranscribe to save a new copy.' : '';
+  if (speech) {
+    const {segments, engine, requested_engine: requested} = speech;
+    if (opening && Array.from($('engine').options).some(o => o.value === engine)) {
+      $('engine').value = engine;
+    }
+    const fallback = requested && engine && requested !== engine;
+    $('saved').textContent = (fallback ? engineName[requested] + ' failed. Fallback saved' : 'Saved') +
+      (engineName[engine] ? ' · ' + engineName[engine] : ' · model unknown');
+    for (const s of segments) row($('speech'), s.start_ms, s.text);
+    if (!segments.length) $('speech').textContent = 'No speech detected.';
+    $('copyText').hidden = !segments.length;
+    $('copyText').textContent = 'Copy text';
+  }
+  reviewHint();
+}
+
+$('viewText').onclick = () => {
+  $('textTitle').focus();
+  $('transcript').scrollIntoView({block: 'nearest'});
+};
+
+$('copyText').onclick = async () => {
+  const speech = saved.speech;
+  try {
+    await navigator.clipboard.writeText(speech.segments.map(s =>
+      time(s.start_ms) + '  ' + s.text).join('\n'));
+    if (speech === saved?.speech) $('copyText').textContent = 'Copied';
+  } catch {
+    error('Could not copy the transcript. Allow clipboard access and try again.');
+  }
+};
+
+$('engine').onchange = () => {
+  if (!placing) reviewHint();
+};
+
 function reviewHint() {
   const pending = current.marks.some(m => m.x === undefined);
-  $('export').hidden = current.exported;
-  $('export').textContent = pending ? 'Resolve saved times' : 'Export locally';
+  const model = engineName[saved?.speech?.engine];
+  const selected = engineName[$('engine').value];
+  $('export').hidden = Boolean(saved?.unreadable && !pending);
+  $('export').textContent = pending ? 'Resolve saved times' : current.exported ? 'Export again' : 'Export locally';
   $('hint').textContent = pending ? 'Choose Place and click the paused picture, or skip a stray time before export.' :
-    'Select a timestamp to jump to it.';
+    saved?.unreadable ? 'Retranscribe before exporting.' :
+    model && selected !== model ? 'Export uses ' + model + ' text. Retranscribe to use ' + selected + '.' :
+    current.exported && saved?.export_current === false ? 'New transcript saved. Export again to include it in a new folder.' :
+    current.exported ? 'The latest export includes this transcript. Export again creates a new folder.' :
+    saved?.speech ? 'Export uses saved text and fresh frames.' :
+    'Export includes local transcription and frames.';
 }
 
 let placing = null;
@@ -607,28 +653,67 @@ $('restore').onclick = () => {
   move($('removed').value, 'restore');
 };
 
-for (const [id, action] of [['export', 'export'], ['recover', 'finish']]) {
-  $(id).onclick = async () => {
-    if (id === 'export') {
-      const first = current.marks.findIndex(m => m.x === undefined);
-      if (first >= 0) {
-        cancelPlace();
-        place(first);
-        return;
-      }
-    }
-    error();
-    lock(true);
-    $('status').textContent = id === 'export' ? 'Transcribing locally…' : 'Recovering…';
-    try {
-      await api(current.id + '/' + action, id === 'export' ? $('engine').value : '');
-    } catch {
-      error(id === 'export' ? 'Export failed. Check FFmpeg, Whisper and available space.' :
-        'Cannot recover this recording. It may be too short or missing media.');
-    }
-    await libraryView(current.id);
+$('recover').onclick = async () => {
+  error();
+  lock(true);
+  $('status').textContent = 'Recovering…';
+  try {
+    await api(current.id + '/finish', '');
+  } catch {
+    error('Cannot recover this recording. It may be too short or missing media.');
+  }
+  await libraryView(current.id);
+};
+
+async function processMedia(action) {
+  if (busy || !saved) return;
+  cancelPlace();
+  const exporting = action === 'export';
+  const first = current.marks.findIndex(m => m.x === undefined);
+  if (exporting && first >= 0) return place(first);
+  error();
+  processing = true;
+  lock(true);
+  const started = performance.now();
+  const label = exporting ? saved.speech ? 'Exporting' : 'Transcribing and exporting' : 'Transcribing locally';
+  const progress = () => {
+    $('status').textContent = label + ' · ' + Math.floor((performance.now() - started) / 1000) + ' s';
   };
+  progress();
+  const timer = setInterval(progress, 1000);
+  let failure;
+  try {
+    current = await api(current.id + '/' + action, JSON.stringify({
+      engine: $('engine').value, revision: saved.revision
+    }));
+    listMarks();
+    lastPins = undefined;
+    refresh();
+  } catch (e) {
+    failure = e;
+  }
+  // An export can fail after recognition succeeded. Refresh without resetting playback.
+  try {
+    await loadSpeech();
+    if (!failure && exporting) {
+      $('hint').textContent = 'Saved in ' + saved.latest + '/. Find all exports in the recording folder.';
+    } else if (failure) {
+      error(failure.status === 409 ? 'Another job is running. Wait for it to finish, then reload.' :
+        failure.status === 412 ? 'Another tab saved changes. Review the updated result before trying again.' :
+        exporting ? 'Export failed. Check FFmpeg, models and free space, then retry export.' :
+        'Transcription failed or returned no usable speech. Check FFmpeg and free space, or try another model.');
+    }
+  } catch {
+    error('Cannot refresh saved speech. Reload the recording before trying again.');
+  } finally {
+    clearInterval(timer);
+    processing = false;
+    $('status').textContent = 'Replay';
+    lock(false);
+  }
 }
+$('transcribe').onclick = () => processMedia('transcribe');
+$('export').onclick = () => processMedia('export');
 window.onbeforeunload = e => { if (capture) e.preventDefault(); };
 window.addEventListener('pagehide', () => { if (capture) stop(capture); });
 libraryView();

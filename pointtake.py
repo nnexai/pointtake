@@ -1,5 +1,4 @@
 """Loopback recorder and library. Only the launcher has the URL capability."""
-import ctypes
 import fcntl
 import json
 import mimetypes
@@ -24,7 +23,7 @@ import workspace
 ROOT = Path(os.environ.get("POINTTAKE_HOME", Path.home() / ".local/share/pointtake")).resolve()
 WEB = Path(__file__).resolve().parent / "web"
 LOCKS = defaultdict(threading.Lock)
-EXPORT = threading.Lock()
+PROCESSING = threading.Lock()
 # The process owns server.lock for its lifetime. A restart releases orphaned takes.
 ACTIVE = {}
 ID = r"[a-f0-9]{32}"
@@ -50,10 +49,11 @@ def describe(folder):
     video = folder / "take.webm"
     ready = video.is_file()
     media_file = video if ready else folder / "stream.part"
+    transcript, exported = media.versions(folder)
     return dict(info, id=folder.name, ready=ready, active=folder in ACTIVE,
                 location=str(folder),
                 size=media_file.stat().st_size if media_file.is_file() else 0,
-                exported=(folder / "export").is_dir())
+                transcribed=bool(transcript), exported=bool(exported))
 
 
 def trash_dir():
@@ -83,18 +83,7 @@ def move_take(folder, restore):
         source, target = target, source
     if not is_take(source):
         raise FileNotFoundError
-    # Path.rename can silently replace an empty directory. Require an exclusive
-    # rename even if another program creates the destination during the move.
-    libc = ctypes.CDLL(None, use_errno=True)
-    src, dst = os.fsencode(source), os.fsencode(target)
-    if sys.platform == "darwin" and hasattr(libc, "renamex_np"):
-        result = libc.renamex_np(src, dst, 4)  # RENAME_EXCL
-    elif sys.platform.startswith("linux") and hasattr(libc, "renameat2"):
-        result = libc.renameat2(-100, src, -100, dst, 1)  # AT_FDCWD, RENAME_NOREPLACE
-    else:
-        raise OSError
-    if result:
-        raise OSError(ctypes.get_errno(), "Cannot move recording")
+    media.rename_new(source, target)
 
 
 def desktop_theme():
@@ -149,7 +138,7 @@ def change(folder, action, body):
     if action == "folder":
         open_local(folder)
     elif (folder / "take.webm").exists():
-        if action in ("place", "skip") and not (folder / "export").exists():
+        if action in ("place", "skip") and not media.versions(folder)[1]:
             placement = json.loads(body)
             if not isinstance(placement, dict):
                 raise ValueError
@@ -165,22 +154,13 @@ def change(folder, action, body):
             else:
                 marks[index] = placement
             save(folder, data)
-        elif action == "export":
-            if any("x" not in m for m in load(folder)["marks"]):
+        elif action in ("open", "open-export"):
+            latest = media.versions(folder)[1]
+            if not latest and action == "open-export":
                 raise ValueError
-            requested = body.decode() if body else media.engines()["default"]
-            if requested not in ("small", "turbo", "parakeet"):
-                raise ValueError
-            with EXPORT:
-                if not (folder / "export").exists():
-                    media.export(folder, load(folder)["marks"], requested)
-        elif action == "open":
-            dest = folder / "export" if (folder / "export").exists() else folder
-            open_local(dest)
+            open_local(folder / media.export_name(latest) if latest else folder)
         elif action == "original":
             open_local(folder / "take.webm")
-        elif action == "open-export":
-            open_local(folder / "export")
         else:
             raise ValueError
     elif action == "chunk" and body:
@@ -256,6 +236,46 @@ class Handler(BaseHTTPRequestHandler):
                 self.wfile.write(chunk)
                 remaining -= len(chunk)
 
+    def process_media(self, folder, action, body):
+        # Reject overlapping work instead of queuing an obsolete request.
+        if not PROCESSING.acquire(blocking=False):
+            return self.reply({}, 409)
+        try:
+            lock = LOCKS[folder]
+            if not lock.acquire(blocking=False):
+                return self.reply({}, 409)
+            try:
+                if not is_take(folder) or not (folder / "take.webm").is_file():
+                    return self.reply({}, 404)
+                version, exported = media.versions(folder)
+                if action == "export" and not body.startswith(b"{"):
+                    # Original clients only ever create the first export.
+                    if exported:
+                        return self.reply(describe(folder))
+                    requested = body.decode() or media.engines()["default"]
+                else:
+                    options = json.loads(body)
+                    if not isinstance(options, dict):
+                        raise ValueError
+                    if options.get("revision") != f"{version}/{exported}":
+                        return self.reply({}, 412)
+                    requested = options.get("engine")
+                if requested not in ("small", "turbo", "parakeet"):
+                    raise ValueError
+                if action == "transcribe":
+                    media.recognize(folder, requested)
+                else:
+                    marks = load(folder)["marks"]
+                    if any("x" not in m for m in marks):
+                        raise ValueError
+                    media.export(folder, marks, requested)
+                result = describe(folder)
+            finally:
+                lock.release()
+        finally:
+            PROCESSING.release()
+        self.reply(result)
+
     def handle_request(self):
         post = self.command == "POST"
         if self.headers.get("Host") != self.server.host or (
@@ -282,6 +302,9 @@ class Handler(BaseHTTPRequestHandler):
             if path == "trash":
                 trash = trash_dir()
                 return self.reply(listing(trash) if trash.exists() else [])
+            match = re.fullmatch(f"({ID})/transcript", path)
+            if match and is_take(ROOT / match[1]):
+                return self.reply(media.saved(ROOT / match[1]))
             match = re.fullmatch(f"({ID})/(take[.]webm|export/timeline[.]json)", path)
             if match and is_take(ROOT / match[1]):
                 return self.serve_file(ROOT / match[1] / match[2])
@@ -320,10 +343,12 @@ class Handler(BaseHTTPRequestHandler):
                 pointer.resize(match[1], json.loads(body))
                 return self.reply({})
             match = re.fullmatch(
-                f"({ID})/(chunk|mark|place|skip|finish|release|export|open|folder|original|open-export|trash|restore)", path)
+                f"({ID})/(chunk|mark|place|skip|finish|release|transcribe|export|open|folder|original|open-export|trash|restore)", path)
             if match:
                 folder = ROOT / match[1]
                 action = match[2]
+                if action in ("transcribe", "export"):
+                    return self.process_media(folder, action, body)
                 lock = LOCKS[folder]
                 if action in ("trash", "restore"):
                     if not lock.acquire(blocking=False):

@@ -1,6 +1,6 @@
 # Pointtake
 
-Record a narrated walkthrough of a desktop window or browser tab. Mark a control from the preview or use the floating Mark button on niri. Play it back with timed marks, then export linked screenshots and a timestamped transcript. Capture, processing and storage stay on your computer.
+Record a narrated walkthrough of a desktop window or browser tab. Mark a control from the preview or use the floating Mark button on niri. Play it back with timed marks, transcribe speech on its own or export a transcript with linked screenshots. Capture, processing and storage stay on your computer.
 
 ## Install
 
@@ -24,17 +24,21 @@ For additional local models, see [Parakeet and Whisper Turbo setup and the Germa
 
 1. Launch **Pointtake** from the Linux application menu or run `~/.local/bin/pointtake`.
 2. Select **Record**, share just the intended window or tab, then allow the default microphone. Wait for **Recording · Mic** and check the level meter. The app records microphone narration only. Use headphones to avoid feedback.
-3. On niri, choose **Move recorder aside**, focus your app and click [floating Mark](#floating-mark). Drag around the shared picture if prompted, then click the target as you speak. Return via the niri overview → Pointtake. On any desktop, you can also click the recorder’s live preview to mark targets. Avoid resizing the source or minimizing it while recording.
+3. On niri, choose **Move recorder aside**, focus your app and click [floating Mark](#floating-mark). If prompted, drag around the entire shared window or just the page for a tab. Check the border and click the target as you speak. Return via the niri overview → Pointtake. On any desktop, you can also click the recorder’s live preview to mark targets. Avoid resizing the source or minimizing it while recording.
 4. Choose **Stop & save** or stop sharing in Chrome. Wait for **Replay**. Use the player controls to seek or choose a mark to pause there. A numbered ring appears for 1.8 seconds per mark. The marks are a separate layer, visible in Pointtake.
-5. If multiple models are installed, choose a **Speech** model. Choose **Export locally** to transcribe on your machine. This can take a while. Select transcript timestamps to seek. **Open export folder** shows the report and images. **Open take.webm** opens the original video in your default player even after export. **Show recording folder** opens its containing folder. Use **Copy path** to copy the full local path shown below the buttons.
+5. Choose a **Model** and select **Transcribe**. You can play and seek while it runs, even with no marks or unresolved times. **View text** jumps to the saved transcript. Select a timestamp to pause there or **Copy text** for timestamped plain text.
+6. To try another model, choose it and select **Retranscribe**. Changing the picker alone leaves the saved text and its model unchanged. Replay shows the model that produced the text, including any fallback. Older recordings with a transcript in their export open with that text ready to use.
+7. For a report with images, choose **Export locally**. It uses saved speech, or transcribes once with the selected model if there is none. Resolve any pending times first. **Export again** creates another folder with fresh frames and links. **Open export folder** opens the latest result. Use **Show recording folder** to find earlier exports.
 
 ### Manage recordings
 
-Choose **Saved recordings** to switch takes. The menu shows local date and time, mark count, media size, export or interruption status and a short folder ID, newest first. The size excludes exports. On Linux, file actions use `xdg-open`. On macOS they use `open`. If opening fails, check your default applications and the displayed location.
+**Open take.webm** opens the original video in your default player even after export. **Show recording folder** opens its containing folder. Use **Copy path** to copy the full local path shown below the buttons.
 
-**Move to Trash…** asks before moving the entire recording folder, including marks, unfinished chunks and any export. Choose **Undo** immediately or open **Trash**, select the recording and choose **Restore recording** even after restarting Pointtake. Pointtake keeps its own private `Trash/` inside the library. It has no purge or permanent deletion function. **Moving to Trash does not free disk space.** Moves require exclusive atomic rename support and fail if the destination exists. If a folder is in use, wait for saving or export to finish and reload before retrying.
+Choose **Saved recordings** to switch takes. The menu shows local date and time, mark count, media size, transcription, export or interruption status and a short folder ID, newest first. The size excludes transcripts and exports. On Linux, file actions use `xdg-open`. On macOS they use `open`. If opening fails, check your default applications and the displayed location.
 
-An active recording is protected across tabs. Stop and save in the original tab. If that tab crashed and the recording still appears in use, finish any other recordings and exports, then restart the **server** (reopening a tab alone does not reset protection). You can then recover saved chunks or move the interrupted take to Trash.
+**Move to Trash…** asks before moving the entire recording folder, including marks, unfinished chunks, transcripts and all exports. Choose **Undo** immediately or open **Trash**, select the recording and choose **Restore recording** even after restarting Pointtake. Pointtake keeps its own private `Trash/` inside the library. It has no purge or permanent deletion function. **Moving to Trash does not free disk space.** Moves require exclusive atomic rename support and fail if the destination exists. If a folder is in use, wait for saving, transcription or export to finish and reload before retrying.
+
+An active recording is protected across tabs. Stop and save in the original tab. If that tab crashed and the recording still appears in use, finish any other recordings, transcriptions and exports, then restart the **server** (reopening a tab alone does not reset protection). You can then recover saved chunks or move the interrupted take to Trash.
 
 The interface follows Chrome’s light or dark preference. On Linux an explicit desktop portal preference takes priority when available via `gdbus`, checked about every five seconds. No desktop settings are changed. macOS appearance, file opening and exclusive rename remain untested.
 
@@ -53,16 +57,18 @@ Tested in isolated nested niri 26.04 with Chrome on Wayland, a synthetic tab sha
 Use a normal-sized window, scrolling tile or browser tab. The **REC · Mark** control floats in the bottom right during recording, even when Pointtake is on another workspace. It reserves no desktop space. Use **↕** to move it to the other corner.
 
 1. On niri 26.04, install GTK 4, GTK4 Layer Shell, PyGObject and Cairo for the system Python. On Fedora run `sudo dnf install gtk4-layer-shell python3-gobject python3-cairo`. Stop any old Pointtake server before running `./install.sh`. Closing the browser alone can leave it running.
-2. Choose **Record**, share just the intended window or tab, then focus it. Keep the whole picture visible on one monitor. Click **Mark**. If prompted, drag between opposite corners of the shared picture. For a **window**, include its title bar and browser controls if visible in the preview. For a **tab**, include only page content, excluding the browser toolbar and sharing banner.
-3. Check the yellow border. Click the intended target as you speak. Pointtake intercepts that click, records the time of the press, then shows a yellow ring and **Mark saved** after saving. Next time, click **Mark** and the target. For a different border, cancel and use **Align** to draw it again. Right-click or choose **Cancel** to exit without marking. The layer times out after 15 seconds.
-4. Use **Align** whenever the window moves, the desktop scrolls or the shared area changes. The border is the final check. niri omits scrolling offsets, and the browser does not identify a shared tab to desktop apps. Pointtake cannot detect every move, tab switch, shadow or popup. Keep the intended tab visible and avoid overlapping windows and menus.
+2. Choose **Record**, share the intended window or tab, then focus it. Keep the whole picture visible on one monitor. Click **Mark**.
+3. If asked, drag once between opposite corners. Pointtake uses these edges to place marks accurately in the recording. For a **tab**, draw around the page only, leaving out browser controls and the sharing banner. For a **window**, include the entire shared picture, including any title bar and controls shown in the preview. Use **Move guide** to shift the instructions to the opposite edge if they cover a corner or target.
+4. Check the yellow border. If it is wrong, choose **Redraw area** and drag again. A click outside the border leaves the guide open for correction. **Click the target** as you speak. Pointtake intercepts the click and timestamps the press. The yellow ring and **Mark saved** confirm the save. To mark again, click **Mark**, check the border and click the next target.
 
-The panel takes no keyboard focus. Only explicitly arming Mark or Align opens a temporary pointer-catching layer on that display. It briefly interrupts hover effects. No global input listener, input-device access, additional screen capture or key binding is required. Preview clicks remain available on every desktop.
+After moving, scrolling or resizing, press **Mark** and check the edges again. Pointtake may ask for a new drag. Use **Redraw area** if needed. niri omits scrolling offsets and the browser does not identify a shared tab to desktop apps. Keep the intended tab visible and avoid overlapping windows and menus.
+
+Right-click or choose **Cancel** to exit before marking. Each step times out after 15 seconds. The panel takes no keyboard focus. Only **Mark** opens a temporary pointer-catching layer on that display. It briefly interrupts hover effects. No global input listener, input-device access, additional screen capture or key binding is required. You can also click the live preview.
 
 ### Feedback and recovery
 
 - **No control** — Check for **Recording · Mic** and the hint below the preview. The server needs the niri session environment and the GTK components above. After updating, save work and restart the server. Use just one active recording.
-- **Wrong focus or shape** — Close overview, refocus the shared app and align the complete picture. Pointtake checks a known fixed cast against the focused window or display. It can automatically locate some floating and full-screen windows. When location is uncertain, align manually. Whole-display capture may include the control, border, feedback and unrelated content.
+- **Wrong focus or shape** — Close overview, refocus the shared app and drag around the complete picture when prompted. Pointtake checks a known fixed cast against the focused window or display. It can automatically locate some floating and full-screen windows. If the shape differs, retry the drag in place. Whole-display capture may include the control, border, feedback and unrelated content.
 - **Save unconfirmed** — Check Marks before repeating. A lost connection or muted stream can prevent confirmation.
 - **Time saved** — A shortcut or a resize during marking can leave a time without a position. In replay, use **Resolve saved times** or choose **Place** beside a time, then click the paused picture. Escape cancels placement. **Skip this time** removes a stray unresolved time, including one past the last available frame. Resolve each pending time before export. Placement preserves the original timestamp.
 
@@ -80,7 +86,7 @@ The shortcut samples a stationary pointer over a focused fixed share with known 
 
 ## Files and privacy
 
-The library defaults to `~/.local/share/pointtake`. To choose another private local directory, set `POINTTAKE_HOME` before launch. Keep it outside source control and synced folders. Each take has its own directory with `take.webm`, `info.json` and, after export,
+The library defaults to `~/.local/share/pointtake`. To choose another private local directory, set `POINTTAKE_HOME` before launch. Keep it outside source control and synced folders. Each take has its own directory with `take.webm` and `info.json`. Successful transcription adds `transcript-1.json`, then `transcript-2.json` and so on. Replay reads the highest numbered copy, or an older export’s timeline if no separate copy exists. Export folders are numbered independently as `export/`, `export-2/`, etc. Keep the names intact. The first export contains
 
 - `export/walkthrough.md` — timestamped speech with relative links to marked JPEGs and a complete list of marks.
 - `export/timeline.json` — speech intervals, mark IDs, positions normalized from the top left, click and frame times in milliseconds, image filenames and one-based segment references.
@@ -93,10 +99,12 @@ The launcher serves the UI on a random IPv4 loopback port with a private session
 ## Limits
 
 - Chrome requests at most 1920×1080 at 15 fps. WebM uses VP9 (VP8 fallback) and Opus with targets of 1.1 Mbit/s video and 48 kbit/s audio. Size varies with motion. Small text and fast motion can lose detail.
-- Keep the tab awake and the server running. Media chunks are saved about once a second. Stopping builds a seek index without re-encoding. An interrupted take may offer **Recover recording**. Use that only after capture stops. Missing final chunks, a very short take or a full disk can prevent recovery. Leave room for a second copy during finalization and temporary PCM audio during export.
+- Keep the tab awake and the server running. Media chunks are saved about once a second. Stopping builds a seek index without re-encoding. An interrupted take may offer **Recover recording**. Use that only after capture stops. Missing final chunks, a very short take or a full disk can prevent recovery. Leave room for a second copy during finalization and temporary PCM audio during transcription.
 - Tested on Linux using an isolated Chrome tab and a synthetic microphone. Physical microphone quality, the desktop window picker, macOS and other browsers remain unverified.
 
 ## Floating Mark verification
+
+Checked in isolated nested niri 26.04 with simulated pointer input, a native GTK sample and a Chrome tab. The recorder was on another workspace. The GTK check used simulated save replies. The browser check used a synthetic microphone and stubbed transcription. All four marks appeared in replay and export, including after scrolling and resizing. Live portal window capture and multiple monitors remain unverified.
 
 In nested niri 26.04, the recorder stayed on another workspace during two one-minute runs. Both used normal scrolling tiles, simulated pointer input, synthetic speech and 960×624 video. Each run used one initial alignment and 12 intercepted target clicks. All 24 rings appeared, no source controls activated and all 24 marks linked to the expected speech. The web run captured a Chrome tab. For the native GTK run a local tab mirrored the sample’s own drawing buffer because the nested compositor lacks a PipeWire casting backend. This tests live GTK interaction and timing but leaves the real window picker unverified.
 
@@ -105,7 +113,7 @@ In nested niri 26.04, the recorder stayed on another workspace during two one-mi
 | GTK sample via local mirror | 0.540 | 0.185 | 32.44 ms | 31.34 ms | 102.36 ms | 80 ms |
 | Chrome tab | 0.590 | 0.267 | 14.44 ms | 14.29 ms | 46.44 ms | 64 ms |
 
-To check a local installation with sample content, put the recorder on another workspace after starting a share. Mark three controls in different corners, checking the border and confirmation each time. Verify that only ordinary clicks operate the controls. Try Cancel and right-click, resize the source, then align again. Stop and confirm the panel closes, replay each mark and compare the linked frames. Repeat for a native window and a tab. Physical input, multiple monitors and the live portal remain unverified.
+To check a local installation with sample content, put the recorder on another workspace after starting a share. Mark three controls in different corners, checking the border and confirmation each time. Verify that only ordinary clicks operate the controls. Try Cancel and right-click, resize the source, then press **Mark** and check the new border. Stop and confirm the panel closes, replay each mark and compare the linked frames. Repeat for a native window and a tab. Physical input, multiple monitors and the live portal remain unverified.
 
 ## Shortcut verification
 
@@ -141,6 +149,8 @@ python3 -m py_compile setup-turbo.py tests/benchmark_asr.py tests/workflow.py
 ```
 
 For a library smoke test, install Playwright in a Python virtual environment (`pip install playwright`) and run `python tests/library.py` with Chrome and FFmpeg. It copies the app to a temporary directory, uses generated video, stubs the file opener and simulates browser and portal theme changes. It checks replay, file actions, confirmation, Undo, restore across server restart, interrupted takes and narrow layouts.
+
+For the offline transcription check on Linux, also install eSpeak NG and both [optional models](docs/asr.md) in the default locations. Run `python tests/transcription.py`. It uses a temporary app, synthetic video and speech, and a stub clipboard. It checks all three models on one take, legacy replay, seeking, fallback, failure, export preservation and Trash recovery.
 
 For the optional one-minute installed-app test on Linux, also install eSpeak NG and, in a Python virtual environment, `pip install playwright numpy 'pillow>=12.1'`. Run `python tests/workflow.py` with Google Chrome installed. It uses a fresh headless browser, a synthetic tab with a moving indicator and binary clock, and a WAV-backed synthetic microphone. A temporary library holds all media. The test restarts the server, seeks and plays across each mark, correlates decoded sound against the input waveform, decodes visual clocks from replay and JPEGs, and checks local Whisper results and links. It prints aggregate metrics. Results vary with hardware, load and browser version.
 

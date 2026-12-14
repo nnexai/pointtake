@@ -71,5 +71,6 @@ func checkControls() throws {
     precondition(messages == [Data("stop\n".utf8)])
 }
 
-try checkControls()
+// Swift's synchronous script entry point runs on the main thread.
+try MainActor.assumeIsolated { try checkControls() }
 print("AppKit alignment, marking, time, cancel and stop passed")

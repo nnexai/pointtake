@@ -11,6 +11,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Exercise floating controls with local AppKit events
+        run: |
+          swiftc macos/Guide.swift tests/macos/main.swift -o "$RUNNER_TEMP/check-controls"
+          "$RUNNER_TEMP/check-controls"
       - name: Install dependencies
         run: |
           brew install python ffmpeg whisper.cpp
@@ -18,10 +22,6 @@ jobs:
           "$RUNNER_TEMP/qa/bin/python" -m pip install numpy playwright
           echo "$RUNNER_TEMP/qa/bin" >> "$GITHUB_PATH"
       - run: ./check.sh
-      - name: Exercise floating controls with local AppKit events
-        run: |
-          swiftc macos/Guide.swift tests/macos/main.swift -o "$RUNNER_TEMP/check-controls"
-          "$RUNNER_TEMP/check-controls"
       - name: Check a clean install in a temporary home
         run: |
           export HOME="$RUNNER_TEMP/pointtake-home"

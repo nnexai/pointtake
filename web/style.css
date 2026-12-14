@@ -113,10 +113,23 @@ dialog .bar { padding-bottom: 0; justify-content: flex-end }
 /* Chrome's optional floating preview, sharing the same recording. */
 .mini { padding: 8px; background: var(--surface); font-size: 14px; height: 100vh;
   display: flex; flex-direction: column; gap: 6px }
-.mini video { position: static; cursor: crosshair; min-height: 0; flex: 1; background: #101e22 }
+.mini .picture { position: relative; flex: 1; min-height: 100px; background: #101e22 }
+.mini video { cursor: crosshair }
+.mini .pin { width: 22px; height: 22px; border-width: 3px }
+.mini .pin b { left: 17px; bottom: 14px; font-size: 12px }
 .mini .bar { padding: 0; gap: 6px; justify-content: flex-end; font-size: 14px }
-.mini span { margin-right: auto; font-variant-numeric: tabular-nums }
-.mini button { padding: 6px 8px }
+.mini .bar span { margin-right: auto; font-variant-numeric: tabular-nums }
+.mini .previewHelp { display: flex; align-items: center; gap: 8px; color: var(--muted);
+  font-size: 13px; line-height: 1.35 }
+.mini .previewHelp span { flex: 1 }
+.mini button { padding: 6px 8px; font-size: 14px; line-height: 1.5 }
+@media (max-width: 350px) {
+  .mini .bar, .mini button { font-size: 13px }
+  .mini .bar span { flex: 1; line-height: 1.2 }
+  .mini button { padding: 5px 6px }
+  .mini .stop::before { display: none }
+  .mini .previewHelp { font-size: 12px }
+}
 
 @media (max-width: 950px) {
   body:has(#welcome[hidden]) header select { order: 3; flex-basis: 100%; max-width: none }

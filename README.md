@@ -49,7 +49,15 @@ The installer puts the app in `~/.local/opt/pointtake` and verifies the [Whisper
 
 A screen share can include notifications, the floating bar and the guide. Close private windows first. Keep the source visible and on one display. If you move or resize it, check the border and use **Redraw area** as needed.
 
-On **macOS** the bar floats across Spaces. Use **Next display** when several screens match. On **niri 26.04+** Pointtake can move itself to a spare workspace once the bar is ready. Other desktops can use **Float controls** in supported Chrome versions. See [floating controls, alignment and shortcuts](docs/controls.md).
+### Using two or more displays
+
+Chrome records one source at a time. Choose the screen, window or tab you want to discuss, even if Pointtake is on another display.
+
+- **macOS** — Leave the floating bar where it’s convenient. Press **Mark** and point on the shared display. If several displays have yellow borders, use the one you selected in Chrome.
+- **niri** — Press **Mark** on any bar. Follow the yellow border to a verified share or drag around the picture on the display where you see it. On niri 26.04+ Pointtake can move itself to a spare workspace.
+- **Without a native bar** — Choose **Float controls** in supported Chrome versions. For an entire screen, move the mini window to an unshared display, choose **Show preview** and click the target in that preview.
+
+See [floating controls, alignment and shortcuts](docs/controls.md).
 
 ## Replay, transcribe and export
 

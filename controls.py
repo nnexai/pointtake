@@ -2,6 +2,7 @@
 import json
 import sys
 import time
+from dataclasses import dataclass
 
 import pointer
 
@@ -23,28 +24,63 @@ def position(rect, x, y):
     return (x - left) / w, (y - top) / h
 
 
-def snapshot(name, source, frame):
-    window, output, overview, casts = pointer.niri("FocusedWindow", "FocusedOutput", "OverviewState", "Casts")
-    if not output or output["name"] != name or overview["is_open"]:
-        raise pointer.Refused("Focus the shared app on this display.")
-    if source and pointer.target(casts) != source:
-        raise pointer.Refused("Sharing changed. Check the preview.")
-    logical = output["logical"]
-    if source and isinstance(source[1], str):
-        if name != source[1]:
-            raise pointer.Refused("Use Mark on the shared display.")
-        return logical, rectangle((0, 0), (logical["width"], logical["height"]), frame)
-    if not window or (source and window["id"] != source[1]):
-        raise pointer.Refused("Focus the shared window first.")
-    # Scrolling offsets and tab content bounds are not in niri IPC. Require
-    # a visible user alignment for those, and show it again before each click.
-    bounds = None
+@dataclass
+class Target:
+    logical: dict
+    window: tuple = ()
+    bounds: tuple | None = None
+
+
+def snapshot(source, frame):
+    """Resolve the single share independently of the bar and keyboard focus."""
+    screen = source and isinstance(source[1], str)
+    queries = ["Outputs", "OverviewState"]
+    if not screen:
+        queries.extend(["Workspaces", "Windows"])
     if source:
-        try:
-            bounds = pointer.geometry(window, output, frame)[1:]
-        except pointer.UnknownBounds:
-            pass
-    return (window["id"], window["workspace_id"], window["layout"], logical), bounds
+        queries.append("Casts")
+    outputs, overview, *rest = pointer.niri(*queries)
+    if overview["is_open"]:
+        raise pointer.Refused("Close overview and try again.")
+    if source and pointer.target(rest.pop()) != source:
+        raise pointer.Refused("Sharing changed. Check the preview.")
+    if screen:
+        name = source[1]
+        logical = outputs[name]["logical"]
+        bounds = rectangle((0, 0), (logical["width"], logical["height"]), frame)
+        return {name: Target(logical, bounds=bounds)}
+
+    # niri has one active (visible) workspace per output, but only one
+    # globally focused window. Never infer visibility from workspace_id alone.
+    spaces, windows = rest
+    by_id = {w["id"]: w for w in windows}
+    targets = {}
+    for space in spaces:
+        name = space["output"]
+        if not name or not space["is_active"]:
+            continue
+        window = by_id.get(space["active_window_id"])
+        if not window or window["workspace_id"] != space["id"]:
+            continue
+        if source and window["id"] != source[1]:
+            continue
+        output = outputs[name]
+        logical = output["logical"]
+        if not logical:
+            continue
+        # A tab can't be identified via IPC. Only reuse the visible border
+        # while the user-selected window, layout and title still match.
+        identity = (window["id"], space["id"], window["layout"], window["is_floating"],
+                    window.get("title") if not source else None)
+        target = targets[name] = Target(logical, identity)
+        if source:
+            try:
+                target.bounds = pointer.window_bounds(window, output, frame)[1:]
+            except pointer.UnknownBounds:
+                pass  # Scrolling offsets or content edges require a drag.
+    if not targets:
+        raise pointer.Refused("Bring the shared window to the front.")
+    return targets
 
 
 def layer(monitor):
@@ -60,14 +96,143 @@ def layer(monitor):
     return win
 
 
+class Controls:
+    """One armed gesture, alignment and outstanding save across all outputs."""
+
+    def __init__(self, send, source, frame, tab, started):
+        self.send, self.source, self.frame = send, source, frame
+        self.tab, self.started = tab, started
+        self.panels = []
+        self.light = self.stopping = False
+        self.armed = False
+        self.mapping = self.pending = self.feedback = self.timer = None
+
+    def rebuild(self, monitors, *_):
+        self.mapping = None
+        self.close("Displays changed. Press Mark again.")
+        for panel in self.panels:
+            panel.destroy()
+        self.panels = [Panel(monitor, self) for monitor in monitors]
+        self.theme(self.light)
+
+    def theme(self, light):
+        self.light = light
+        for panel in self.panels:
+            if light:
+                panel.win.add_css_class("light")
+            else:
+                panel.win.remove_css_class("light")
+            if panel.surface:
+                panel.canvas.queue_draw()
+
+    def changed(self, *_):
+        self.mapping = None
+        self.close("Size changed. Press Mark again.")
+
+    def stop(self):
+        if self.stopping or self.armed:
+            return
+        self.stopping = True
+        for panel in self.panels:
+            panel.win.set_sensitive(False)
+            panel.status("Stopping…")
+        self.send(b"stop")
+
+    def submit(self, name, at, **point):
+        if self.pending or self.stopping:
+            return
+        self.pending = name, bool(point)
+        self.restart_timer()
+        self.send(json.dumps(dict(at=at, frame=self.frame, output=name, **point)).encode())
+
+    def confirm(self, name, reply):
+        if not self.pending or name != self.pending[0]:
+            return
+        _, spatial = self.pending
+        self.pending = None
+        if reply == "p" and spatial:
+            message = "Mark saved"
+        elif reply == "t":
+            message = "Time saved. Place in replay." if spatial else "Time saved"
+        else:
+            message = "Check Marks. Save unconfirmed."
+        if self.armed:
+            # Even a fast refusal must absorb a second click on either screen.
+            self.feedback = message
+            for panel in self.panels:
+                if reply != "p":
+                    panel.flash = None
+                panel.canvas.queue_draw()
+            self.restart_timer(500)
+        else:
+            self.close(message)
+
+    def restart_timer(self, delay=15000):
+        if self.timer:
+            GLib.source_remove(self.timer)
+        self.timer = GLib.timeout_add(delay, self.expire)
+
+    def expire(self):
+        self.timer = None
+        if self.pending:
+            self.close("Check Marks. Save unconfirmed.")
+        else:
+            self.close(self.feedback or "Timed out. Press Mark again.")
+        return False
+
+    def close(self, text="Cancelled"):
+        self.armed = False
+        self.feedback = None
+        # The pipe replies once per event (or disconnects), keyed only by
+        # output. A timeout or hotplug mustn't let a late reply confirm a
+        # subsequent click on that connector.
+        if self.timer and not self.pending:
+            GLib.source_remove(self.timer)
+            self.timer = None
+        for panel in self.panels:
+            panel.dismiss()
+            panel.status(text)
+
+    def arm(self):
+        if self.armed or self.pending or self.stopping:
+            return
+        try:
+            targets = snapshot(self.source, self.frame)
+            names = {panel.name for panel in self.panels}
+            if None in names or len(names) != len(self.panels) or not targets.keys() <= names:
+                raise pointer.Refused("Check displays and press Mark again.")
+            if self.mapping:
+                name, state, _ = self.mapping
+                if targets.get(name) != state:
+                    self.mapping = None
+            self.armed = True
+            for panel in self.panels:
+                panel.show(targets.get(panel.name))
+            self.restart_timer()
+        except pointer.Refused as exc:
+            self.mapping = None
+            self.close(str(exc))
+        except (OSError, KeyError, TypeError, ValueError, RuntimeError):
+            self.mapping = None
+            self.close("Check niri and active share")
+
+    def align(self, panel, rect):
+        self.mapping = (panel.name, panel.target, rect) if rect else None
+        for view in self.panels:
+            view.rect = rect if view is panel else None
+            view.drag = view.error = None
+            view.canvas.queue_draw()
+
+    def ready(self):
+        return next((p.name for p in self.panels if p.rect), None)
+
+
 class Panel:
-    def __init__(self, monitor, send, source, frame, tab, started):
-        self.monitor, self.send = monitor, send
-        self.source, self.frame, self.tab = source, frame, tab
-        self.started = started
-        self.saving_time = False
-        self.mapping = self.surface = self.flash = None
-        self.timer = self.clear = None
+    def __init__(self, monitor, controls):
+        self.monitor, self.controls = monitor, controls
+        self.handlers = [monitor.connect("notify::" + prop, controls.changed)
+                         for prop in ("connector", "geometry", "scale-factor", "scale")]
+        self.clear = self.surface = None
         self.win = layer(monitor)
         self.win.set_resizable(False)
         Layer.set_anchor(self.win, Layer.Edge.RIGHT, True)
@@ -80,13 +245,14 @@ class Panel:
         self.label = Gtk.Label(hexpand=True, xalign=.5, width_chars=11)
         box.append(self.label)
         self.clock()
-        GLib.timeout_add(500, self.clock)
-        for text, callback in [("Mark", self.arm), ("Save time", self.save_time),
-                               ("Stop & save", self.stop), ("↕", self.move)]:
+        self.clock_id = GLib.timeout_add(500, self.clock)
+        for text, callback in [("Mark", controls.arm), ("Save time", self.save_time),
+                               ("Stop & save", controls.stop), ("↕", self.move)]:
             button = Gtk.Button(label=text)
             button.connect("clicked", lambda _, fn=callback: fn())
             if text == "Mark":
                 button.add_css_class("mark")
+                button.set_tooltip_text("Mark on the shared display from any bar")
             elif text == "Save time":
                 button.set_tooltip_text("Save this moment and place the mark in replay")
             elif text == "Stop & save":
@@ -96,26 +262,21 @@ class Panel:
             box.append(button)
         self.win.present()
 
+    @property
+    def name(self):
+        # A newly plugged GdkMonitor can appear before its connector is set.
+        return self.monitor.get_connector()
+
     def clock(self):
         if not self.clear:
-            seconds = max(0, int(time.time() - self.started / 1000))
+            seconds = max(0, int(time.time() - self.controls.started / 1000))
             self.label.set_text(f"● {seconds // 60:02}:{seconds % 60:02}")
         return True
 
-    def stop(self):
-        self.win.set_sensitive(False)
-        self.status("Stopping…")
-        self.send(b"stop")
-
     def save_time(self):
-        if not self.saving_time:
-            self.saving_time = True
+        if not (self.controls.armed or self.controls.pending or self.controls.stopping):
             self.status("Saving…")
-            self.submit(time.time() * 1000)
-
-    def submit(self, at, **point):
-        self.send(json.dumps(dict(at=at, frame=self.frame, output=self.monitor.get_connector(),
-                                  **point)).encode())
+            self.controls.submit(self.name, time.time() * 1000)
 
     def move(self):
         self.bottom = not self.bottom
@@ -135,165 +296,143 @@ class Panel:
 
         self.clear = GLib.timeout_add(3500, reset)
 
-    def close(self, text="Cancelled"):
-        if self.timer:
-            GLib.source_remove(self.timer)
-            self.timer = None
-        if self.surface:
-            self.surface.destroy()
-            self.surface = None
-        self.win.set_visible(True)
-        self.status(text)
+    def destroy(self):
+        for handler in self.handlers:
+            self.monitor.disconnect(handler)
+        GLib.source_remove(self.clock_id)
+        if self.clear:
+            GLib.source_remove(self.clear)
+        self.win.destroy()
 
-    def check(self):
-        state, bounds = snapshot(self.monitor.get_connector(), self.source, self.frame)
-        if self.mapping and self.mapping[0] != state:
-            self.mapping = None
-        return state, bounds
-
-    def arm(self):
-        if self.saving_time:
-            return
+    def dismiss(self):
         if self.surface:
-            self.close()
-        try:
-            self.state, auto = self.check()
-        except pointer.Refused as exc:
-            self.status(str(exc))
-            return
-        except (OSError, KeyError, TypeError, ValueError):
-            self.status("Check niri and active share")
-            return
-        self.rect = self.mapping[1] if self.mapping else auto
+            surface, self.surface = self.surface, None
+            surface.destroy()
+            self.win.set_visible(True)
+
+    def show(self, target):
+        self.target = target
+        self.rect = target.bounds if target else None
+        mapping = self.controls.mapping
+        if mapping and mapping[0] == self.name:
+            self.rect = mapping[2]
         self.guide_top = self.bottom
-        self.error = None
-        self.drag = self.flash = None
-        self.confirmed = False
+        self.error = self.drag = self.flash = None
         self.surface = layer(self.monitor)
         for edge in (Layer.Edge.LEFT, Layer.Edge.TOP, Layer.Edge.RIGHT, Layer.Edge.BOTTOM):
             Layer.set_anchor(self.surface, edge, True)
         self.canvas = Gtk.DrawingArea()
         self.canvas.set_draw_func(self.draw)
-        self.canvas.set_cursor_from_name("crosshair")
+        self.canvas.set_cursor_from_name("crosshair" if target else "default")
         self.surface.set_child(self.canvas)
-        gesture = Gtk.GestureDrag()
-        gesture.set_button(0)
-        gesture.connect("drag-begin", self.begin)
-        gesture.connect("drag-update", self.update)
-        gesture.connect("drag-end", self.end)
-        self.canvas.add_controller(gesture)
-        self.win.set_visible(False)
+        self.gesture = Gtk.GestureDrag()
+        self.gesture.set_button(0)
+        self.gesture.connect("drag-begin", self.begin)
+        self.gesture.connect("drag-update", self.update)
+        self.gesture.connect("drag-end", self.end)
+        self.canvas.add_controller(self.gesture)
         self.surface.present()
-        self.restart_timer()
+        self.win.set_visible(False)
 
-    def restart_timer(self):
-        if self.timer:
-            GLib.source_remove(self.timer)
-        self.timer = GLib.timeout_add_seconds(15, self.expire)
-
-    def expire(self):
-        self.timer = None
-        self.close("Check Marks. Save unconfirmed." if self.flash else "Timed out. Press Mark again.")
-        return False
+    def active(self, gesture):
+        return (self.surface and gesture is self.gesture and self.controls.armed
+                and not self.controls.pending and not self.controls.feedback)
 
     def begin(self, gesture, x, y):
+        if not self.active(gesture):
+            return
         self.at = time.time() * 1000
         self.button = gesture.get_current_button()
         self.start = (x, y)
         self.action = self.hit(x, y)
+        self.initial_rect = self.rect
+        self.moved = False
 
     def update(self, gesture, dx, dy):
-        if not self.rect and not self.action and self.button == 1:
+        if not self.active(gesture):
+            return
+        if max(abs(dx), abs(dy)) > 6:
+            self.moved = True
+        if self.target and not self.rect and not self.action and self.button == 1:
             self.drag = (self.start, (self.start[0] + dx, self.start[1] + dy))
             self.canvas.queue_draw()
 
     def end(self, gesture, dx, dy):
-        if not self.surface or self.flash:
+        if not self.active(gesture):
             return
+        controls = self.controls
         x, y = self.start
         if self.button != 1:
-            self.close()
+            controls.close()
             return
         if self.action:
             if self.hit(x + dx, y + dy) != self.action:
                 return
             if self.action == "Cancel":
-                self.close()
+                controls.close()
                 return
             if self.action == "Move guide":
                 self.guide_top = not self.guide_top
             elif self.action == "Redraw area":
-                self.rect = self.mapping = self.error = None
-            self.restart_timer()
+                controls.align(self, None)
+            controls.restart_timer()
             self.canvas.queue_draw()
             return
+        if not self.target or self.initial_rect != self.rect:
+            return  # Shield other displays and discard gestures across realignment.
         try:
-            state, _ = self.check()
-            if state != self.state:
-                raise pointer.Refused("Window changed. Press Mark again.")
+            current = snapshot(controls.source, controls.frame).get(self.name)
+            width, height = self.canvas.get_width(), self.canvas.get_height()
+            if (current != self.target or width != current.logical["width"]
+                    or height != current.logical["height"]):
+                raise pointer.Refused("Picture changed. Press Mark again.")
             if not self.rect:
                 self.drag = None
+                if not (0 <= x + dx <= width and 0 <= y + dy <= height):
+                    raise pointer.Refused("Keep the full picture on one display.")
                 try:
-                    self.rect = rectangle(self.start, (x + dx, y + dy), self.frame)
+                    rect = rectangle(self.start, (x + dx, y + dy), controls.frame)
                 except pointer.Refused as exc:
                     self.error = str(exc)
                 else:
-                    self.mapping = state, self.rect
-                    self.error = None
-                self.restart_timer()
+                    controls.align(self, rect)
+                controls.restart_timer()
                 self.canvas.queue_draw()
                 return
-            if max(abs(dx), abs(dy)) > 6 or time.time() * 1000 - self.at > 1000:
+            if self.moved or max(abs(dx), abs(dy)) > 6 or time.time() * 1000 - self.at > 1000:
                 raise pointer.Refused("Click once inside the border.")
             try:
+                position(self.rect, x + dx, y + dy)
                 u, v = position(self.rect, x, y)
             except pointer.Refused as exc:
                 self.error = str(exc)
-                self.restart_timer()
+                controls.restart_timer()
                 self.canvas.queue_draw()
                 return
             self.flash = x, y
-            # Swallow a second click while waiting for the recorder and showing the ring.
-            self.restart_timer()
-            self.canvas.queue_draw()
-            self.submit(self.at, x=u, y=v)
+            controls.submit(self.name, self.at, x=u, y=v)
+            for panel in controls.panels:
+                panel.canvas.queue_draw()
         except pointer.Refused as exc:
-            self.close(str(exc))
+            controls.mapping = None
+            controls.close(str(exc))
         except (OSError, KeyError, TypeError, ValueError):
-            self.close("Check recording and shared app")
-
-    def confirm(self, reply):
-        if self.saving_time:
-            self.saving_time = False
-            self.status("Time saved" if reply == "t" else "Check Marks")
-            return
-        if not self.flash or not self.surface:
-            return
-        if reply != "p":
-            self.close("Time saved. Place in replay." if reply == "t" else "Check Marks. Save unconfirmed.")
-            return
-        self.confirmed = True
-        self.canvas.queue_draw()
-        GLib.source_remove(self.timer)
-        self.timer = GLib.timeout_add(500, self.saved)
-
-    def saved(self):
-        self.timer = None
-        self.close("Mark saved")
-        return False
+            controls.mapping = None
+            controls.close("Check recording and shared app")
 
     def guide(self, width, height):
-        left = (width - 640) / 2
+        size = min(640, width - 8)
+        left = (width - size) / 2
         top = 12 if self.guide_top else height - 76
         buttons = [("Cancel", 82), ("Move guide", 106)]
         if self.rect:
             buttons.append(("Redraw area", 118))
-        right = left + 636
+        right = left + size - 4
         boxes = {}
-        for label, size in buttons:
-            right -= size + 6
-            boxes[label] = (right, top + 12, size, 40)
-        return (left, top, 640, 64), boxes
+        for label, button_width in buttons:
+            right -= button_width + 6
+            boxes[label] = (right, top + 12, button_width, 40)
+        return (left, top, size, 64), boxes
 
     def hit(self, x, y):
         banner, buttons = self.guide(self.canvas.get_width(), self.canvas.get_height())
@@ -304,16 +443,23 @@ class Panel:
 
     def guidance(self):
         if self.rect:
-            return self.error or "Click the target to save a mark", "Wrong border? Choose Redraw area."
-        instruction = ("Drag around the page, excluding the toolbar" if self.tab
+            return self.error or "Click the target to save a mark", f"Ready on {self.name} · Check the border"
+        ready = self.controls.ready()
+        if not self.target:
+            destinations = ", ".join(p.name for p in self.controls.panels if p.target)
+            return (f"Mark on {ready}" if ready else f"Align on {destinations}",
+                    "Right-click anywhere to cancel")
+        instruction = ("Drag around the page, excluding the toolbar" if self.controls.tab
                        else "Drag around the entire shared picture")
-        return self.error or instruction, "These edges help place marks in the recording."
+        hint = f"Ready on {ready} · Drag here to switch" if ready else f"Align here on {self.name}"
+        return self.error or instruction, hint
 
     def draw(self, area, ctx, width, height):
-        ctx.set_source_rgba(0, 0, 0, .004 if self.flash else .15)
+        saving = self.controls.pending or self.controls.feedback
+        ctx.set_source_rgba(0, 0, 0, .004 if saving else .15)
         ctx.paint()
-        if self.flash:
-            if not self.confirmed:
+        if saving:
+            if not self.controls.feedback or not self.flash:
                 return
             for stroke, rgb in [(8, (.05, .1, .12)), (4, (1, .8, .15))]:
                 ctx.arc(*self.flash, 18, 0, 6.284)
@@ -344,14 +490,20 @@ class Panel:
         ctx.set_source_rgb(*ink)
         ctx.stroke()
         left, top, _, _ = banner
+        space = min(box[0] for box in buttons.values()) - left - 22
         for i, line in enumerate(self.guidance()):
             ctx.select_font_face("sans", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_NORMAL if i
                                  else cairo.FONT_WEIGHT_BOLD)
-            ctx.set_font_size(14 if i else 16)
+            size = 14 if i else 16
+            ctx.set_font_size(size)
+            extent = ctx.text_extents(line).x_advance
+            if extent > space:
+                ctx.set_font_size(max(1, size * space / extent))
             accent = (.05, .34, .31) if light else (1, .81, .26)
             ctx.set_source_rgb(*(ink if i else accent))
             ctx.move_to(left + 14, top + 26 + i * 22)
             ctx.show_text(line)
+        ctx.set_font_size(14)
         for label, box in buttons.items():
             x, y, w, h = box
             ctx.set_source_rgb(*ink)
@@ -395,8 +547,11 @@ def main():
       .panel button:hover, .light .panel button:hover { background: #217765; color: white; }
     """)
     Gtk.StyleContext.add_provider_for_display(display, style, Gtk.STYLE_PROVIDER_PRIORITY_USER)
-    panels = [Panel(monitor, send, **options) for monitor in display.get_monitors()]
-    if not panels:
+    controls = Controls(send, **options)
+    monitors = display.get_monitors()
+    monitors.connect("items-changed", controls.rebuild)
+    controls.rebuild(monitors)
+    if not controls.panels:
         return
     loop = GLib.MainLoop()
 
@@ -408,20 +563,12 @@ def main():
                 return False
             update = json.loads(packet)
             if "theme" in update:
-                for panel in panels:
-                    if update["theme"] == "light":
-                        panel.win.add_css_class("light")
-                    else:
-                        panel.win.remove_css_class("light")
+                controls.theme(update["theme"] == "light")
             elif "frame" in update:
-                frame = update["frame"]
-                for panel in panels:
-                    panel.frame, panel.mapping = frame, None
-                    panel.close("Size changed. Press Mark again.")
+                controls.frame = update["frame"]
+                controls.changed()
             else:
-                for panel in panels:
-                    if panel.monitor.get_connector() == update["output"]:
-                        panel.confirm(update["reply"])
+                controls.confirm(update["output"], update["reply"])
             return True
         except OSError:
             loop.quit()

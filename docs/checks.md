@@ -19,7 +19,7 @@ python tests/capture.py
 ```
 
 - **Library** uses a generated clip and a stub file opener. It checks replay, placement, file actions, Trash, Undo, restore after restart, interrupted takes, narrow layouts and theme switching.
-- **Capture** feeds a generated canvas and tone into Chrome’s MediaRecorder. It checks app window sizing, all three source choices, a changed or unreported choice in the picker, cancellation, microphone denial, preview visibility, floating controls, closing the mini window, stopping via Chrome, and whole-frame export with a sample transcript. Neither test asks for access to real devices.
+- **Capture** feeds a generated canvas and tone into Chrome’s MediaRecorder. It checks app window sizing, all three source choices, a changed or unreported choice in the picker, cancellation, microphone denial, preview visibility, reopening floating controls and stopping via Chrome. It clicks a target in tall and wide mini windows, ignores clicks in the margins and checks placement in replay and exported images. A sample transcript covers speech links and whole-frame export. Neither test asks for access to real devices.
 
 For the installed application on Linux, also install eSpeak NG and run
 
@@ -52,6 +52,8 @@ The last four checks used isolated desktops and simulated input. Target clicks l
 - On X11, Chrome captured a native GTK window and a full 1280×720 display with Pointtake minimized and the Chrome controls floating. Saved times were placed in replay.
 - On GNOME Wayland, Chrome and the desktop portal shared the 1366×736 GTK window over PipeWire. Two additional short runs selected each of two virtual displays (1366×768 and 1280×720). Both previews stayed hidden during screen capture. All four saved times exported as whole frames with speech links.
 
+Separate multi-display checks exercised two isolated Wayland outputs at 100% and 150% scaling with simulated niri IPC, plus nested niri 26.04. They covered switching displays, cancellation, duplicate clicks, scaling changes and reconnection. A generated 60.063-second Chrome recording linked all 12 marks to the expected speech. It used 0.829 MB/min with a 0.551 MB export. Maximum differences were 14.44 ms from mark to speech, 13.12 ms from replay ring to speech and 45 ms from gesture to exported frame.
+
 These figures measure synchronization against a waveform and clock. Recognition timestamps can differ by much more. Load, motion, browser version, display size and microphone hardware can affect the results.
 
 ## Checking a desktop manually
@@ -59,11 +61,13 @@ These figures measure synchronization against a waveform and clock. Recognition 
 1. Open a sample with three distinct controls. Choose each share type in turn and check the actual source and microphone meter. On a screen share, verify that the preview starts hidden.
 2. Keep the recorder out of the way. Press **Mark**, align if needed and point to each control while saying its name. Verify the source receives no click. Cancel a mark, then move or resize the source and check the next alignment. Try **Save time** during a general comment.
 3. Stop from the bar. Confirm it disappears, Chrome stops sharing and Pointtake reaches **Replay**. Listen across each mark, compare the ring with the spoken target and check that **Use whole frame** preserves the unboxed moment. Open the local export and compare each linked picture.
-4. On macOS, check Finder launch, display changes and **Next display** on matching screens. On niri, check the desktop portal, focus, automatic workspace move and its opt-out. On other desktops, close and reopen **Float controls** while recording the sample.
+4. On macOS, check Finder launch and leave the bar on another display. Try two screens with matching proportions, move a tab between displays and disconnect a display while the guide is open.
+5. On niri, check the portal, automatic workspace move and its opt-out. Press **Mark** on a different display from the shared app. Check the border, cancel from the other display and repeat with a tab moved between displays.
+6. Without a native bar, move **Float controls** to an unshared display, show the screen preview, mark a target and reopen the controls. The preview should start hidden again.
 
 ## macOS verification
 
-The manual [macOS build check](https://github.com/nnexai/pointtake/actions/workflows/macos.yml) runs the fast checks, installs and updates the app in a temporary home, checks the Homebrew link, exercises the installed helper over pipes and runs the isolated Chrome checks. A separate AppKit test drives the buttons and sends synthetic events directly to the guide. It checks alignment, coordinate conversion, the press timestamp, moving the instructions, acknowledgements, cancellation and stopping.
+The manual [macOS build check](https://github.com/nnexai/pointtake/actions/workflows/macos.yml) runs the fast checks, installs and updates the app in a temporary home, checks the Homebrew link, exercises the installed helper over pipes and runs the isolated Chrome checks. A separate AppKit test drives the buttons and sends synthetic events directly to the guides. It uses the host display and simulated layouts with different scales, negative origins and matching screens. It checks alignment across displays, coordinate conversion, press timestamps, moving the instructions, disconnection, acknowledgements, cancellation and stopping.
 
 To run just that test in a graphical macOS session, use the commands below. The guide briefly covers the display. It captures no media.
 

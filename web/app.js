@@ -91,16 +91,21 @@ function picture(player) {
 let lastPins;
 function paint(ms) {
   $('clock').textContent = time(ms);
+  lastPins = paintPins(video, $('overlay'), ms, lastPins);
+}
+
+function paintPins(player, overlay, ms, previous) {
   const active = [];
   current.marks.forEach((m, i) => {
     if (ms + 1 >= m.ms && ms < m.ms + 1800) active.push(i);
   });
-  const {w, h, left, top} = picture(video);
+  const {w, h, left, top} = picture(player);
   const key = [w, h, left, top, ...active].join('/');
-  if (lastPins === key) return;
-  lastPins = key;
-  $('overlay').replaceChildren();
-  Array.from($('marks').children).forEach((el, i) => el.classList.toggle('active', active.includes(i)));
+  if (previous === key) return key;
+  overlay.replaceChildren();
+  if (player === video) {
+    Array.from($('marks').children).forEach((el, i) => el.classList.toggle('active', active.includes(i)));
+  }
   for (const i of active) {
     const m = current.marks[i];
     if (m.x === undefined) continue;
@@ -111,8 +116,9 @@ function paint(ms) {
     const label = document.createElement('b');
     label.textContent = i + 1;
     pin.append(label);
-    $('overlay').append(pin);
+    overlay.append(pin);
   }
+  return key;
 }
 
 function tick() {

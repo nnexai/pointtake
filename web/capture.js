@@ -31,19 +31,24 @@ function preview(c, visible) {
   $('stage').classList.toggle('covered', !visible);
   $('shield').hidden = visible;
   $('togglePreview').textContent = visible ? 'Hide preview' : 'Show preview';
-  $('shieldHint').textContent = c.monitor ?
-    'Your screen is still being recorded. Keeping the preview hidden avoids a repeating image.' :
+  $('shieldHint').textContent = !c.previewByDefault ?
+    'Recording continues. Show the preview on an unshared display to avoid a repeating image.' :
     'Your source is still being recorded. Show the preview to mark a target here.';
 }
 
 function markHint(c) {
-  const guidance = c.mode === 'screen' ? 'Check the display, then click the target.' :
-    'If prompted, drag around ' + (c.tab ? 'the page without the toolbar' : 'the full shared picture') +
-    ', then click a target.';
+  const guidance = c.mode === 'screen' ? 'Check the border and click only on the shared display.' :
+    'If prompted, drag around only ' + (c.tab ? 'the shared page without the toolbar' : 'the shared picture') +
+    ', then click your target.';
   $('float').hidden = c.panel !== false || !window.documentPictureInPicture;
-  $('hint').textContent = c.panel ? 'Choose Mark on the floating bar. ' + guidance :
-    !$('float').hidden ? 'Choose Float controls to keep recording with Pointtake minimized.' :
-    'Click a target in the preview to mark it.';
+  if (c.panel) {
+    $('hint').textContent = 'Use Mark from any display. ' + guidance;
+  } else if (!$('float').hidden && !c.previewByDefault) {
+    $('hint').textContent = 'Choose Float controls and drag the window to another display. Show the preview to mark targets.';
+  } else {
+    $('hint').textContent = 'Click the shared picture to mark a target.' +
+      ($('float').hidden ? '' : ' Use Float controls to keep the preview on top.');
+  }
 }
 
 async function listen(c, idle) {
@@ -151,39 +156,79 @@ async function moveAside(c) {
   }
 }
 
+const miniBarHeight = 110;
+
+// A screen may include this window. Require an explicit click on every open,
+// even if Chrome remembers where the user last put the controls.
+function screenPreview(c, mini, frame, live) {
+  const doc = mini.document;
+  const help = doc.createElement('div'), hint = doc.createElement('span');
+  const toggle = $('togglePreview').cloneNode();
+  help.className = 'previewHelp';
+  help.append(hint, toggle);
+  frame.before(help);
+  const show = visible => {
+    frame.hidden = !visible;
+    live.srcObject = visible ? c.screen : null;
+    hint.textContent = visible ? 'Click the shared picture to mark a target.' :
+      'Move to an unshared display first to avoid a repeating image.';
+    toggle.textContent = visible ? 'Hide preview' : 'Show preview';
+    toggle.setAttribute('aria-expanded', String(visible));
+  };
+  show(false);
+  toggle.onclick = () => {
+    show(frame.hidden);
+    // Chrome permits PiP resizing during a click. Keep controls above the
+    // picture in case the window manager limits the requested height.
+    const extra = frame.hidden ? 0 : Math.round(mini.innerWidth * 9 / 16);
+    mini.resizeBy(0, miniBarHeight + extra - mini.innerHeight);
+  };
+}
+
 // On desktops without a native bar, Chrome can float a second view of the
 // existing stream. It never requests another capture or takes input globally.
 async function floatControls(c) {
   if (!c || c.stopping || c.mini) return;
   $('float').disabled = true;
   try {
-    const withPreview = c.tab || c.surface === 'window';
-    const mini = await documentPictureInPicture.requestWindow({width: 390, height: withPreview ? 285 : 65});
+    const mini = await documentPictureInPicture.requestWindow({
+      width: 390, height: c.previewByDefault ? 285 : miniBarHeight, preferInitialWindowPlacement: true
+    });
     if (c.stopping) return mini.close();
     c.mini = mini;
     const doc = mini.document;
     doc.title = 'Pointtake';
     doc.body.className = 'mini';
     doc.head.append(document.querySelector('link[rel=stylesheet]').cloneNode());
-    if (withPreview) {
-      const live = doc.createElement('video');
-      live.muted = live.autoplay = live.playsInline = true;
-      live.srcObject = c.screen;
-      live.title = 'Click to mark a target';
-      live.onclick = video.onclick;
-      doc.body.append(live);
-    }
+    const frame = doc.createElement('div'), overlay = doc.createElement('div');
+    frame.className = 'picture';
+    overlay.id = 'overlay';
+    const live = doc.createElement('video');
+    live.muted = live.autoplay = live.playsInline = true;
+    live.title = 'Click to mark a target';
+    frame.append(live, overlay);
     const bar = doc.createElement('div'), label = doc.createElement('span');
     bar.className = 'bar';
     const stamp = $('saveTime').cloneNode(true), stopButton = $('stop').cloneNode(true);
-    stamp.onclick = () => saveTime(c);
+    stamp.onclick = () => { saveTime(c); update(); };
     stopButton.onclick = () => stop(c);
     bar.append(label, stamp, stopButton);
-    doc.body.append(bar);
+    if (c.previewByDefault) {
+      live.srcObject = c.screen;
+      doc.body.append(frame, bar);
+    } else {
+      doc.body.append(bar, frame);
+      screenPreview(c, mini, frame, live);
+    }
+    let pins;
     const update = () => {
+      const ms = performance.now() - c.start;
       doc.documentElement.style.colorScheme = document.documentElement.style.colorScheme;
-      label.textContent = time(performance.now() - c.start).slice(0, -2) + ' · ' + countMarks(c.take);
+      label.textContent = time(ms).slice(0, -2) + ' · ' + countMarks(c.take);
+      if (!frame.hidden && live.videoWidth) pins = paintPins(live, overlay, ms, pins);
     };
+    live.onloadeddata = mini.onresize = update;
+    live.onclick = event => { video.onclick(event); update(); };
     update();
     const interval = mini.setInterval(update, 250);
     mini.addEventListener('pagehide', () => {
@@ -256,6 +301,7 @@ async function record(preferred) {
     c.surface = screen.getSettings().displaySurface;
     c.tab = c.surface === 'browser';
     c.monitor = c.surface === 'monitor';
+    c.previewByDefault = c.tab || c.surface === 'window';
     screen.onended = () => stop(c);
     $('prepare').textContent = 'Allow the microphone to start recording…';
     c.mic = await navigator.mediaDevices.getUserMedia({audio: {
@@ -284,7 +330,7 @@ async function record(preferred) {
     if (c.stopping) throw new Error();
     showTake(c.take, true);
     $('float').disabled = false;
-    preview(c, c.tab || c.surface === 'window');
+    preview(c, c.previewByDefault);
     recorder.ondataavailable = e => { if (e.data.size) enqueue(c, 'chunk', e.data); };
     recorder.onstop = () => finish(c);
     recorder.onerror = () => { error('Capture ended unexpectedly. Check the saved recording.'); stop(c); };

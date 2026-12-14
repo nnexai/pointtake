@@ -15,7 +15,10 @@ The guide catches clicks only while armed and can interrupt hover effects. It ne
 
 ## macOS
 
-Drag the bar by its background onto the display showing the shared window or tab. For an entire screen, the guide uses matching display bounds automatically. If several displays fit, use **Next display** to put the bar on the right one before pressing **Mark**. If no display matches, align the picture manually.
+The bar floats across Spaces. Drag its background to park it wherever you like. Press **Mark** there and use the guides on your displays. The bar returns after you mark or cancel.
+
+- **Window or tab** — Drag around the shared picture on the display where you see it, then click a target. If you move it to another display, press **Mark** and drag there to replace the old border.
+- **Entire screen** — Look for a yellow border on displays with the same proportions as the recording. Chrome doesn’t tell the bar which of several matching screens you chose. Click only on the one you shared. If none match, drag around the shared picture first.
 
 If the marking instructions cover a target, click the instructions to move them to the opposite edge.
 
@@ -23,13 +26,17 @@ For a keyboard shortcut, create a **Run Shell Script** action in Shortcuts with 
 
 ## niri
 
-Install the [GTK dependencies](../README.md#linux) for the system Python. Start Pointtake from your niri session. The bar uses GTK 4 Layer Shell, takes no keyboard focus and reserves no desktop space. Use **↕** to switch corners and **Move guide** to shift the instructions away from a target. **Cancel** dismisses the guide.
+Install the [GTK dependencies](../README.md#linux) for the system Python. Start Pointtake from your niri session. Each display gets a bar. Press **Mark** on any of them, even if another display has keyboard focus.
+
+- For a fixed PipeWire share, the guide points you to the shared display. For windows, keep the shared app in front on its visible workspace. A screen and some full-screen or floating windows get a border automatically.
+- For tabs and scrolling tiles, drag around the picture on the display showing it. Look for **Ready on** and the connector name. Drag on another eligible display to move the alignment. Use **Redraw area** to correct it on the same display.
+- If marking is unavailable, close the overview and bring the shared window to the front. Check the border after scrolling the desktop. After reconnecting a monitor or changing display scale, press **Mark** again.
+
+The bars use GTK 4 Layer Shell, take no keyboard focus and reserve no desktop space. Use **↕** to switch corners and **Move guide** to shift the instructions away from a target. **Cancel** on any display dismisses all guides.
 
 On niri 26.04 or later, the launcher can move Pointtake to an empty, unnamed workspace on the same display. Clear **Move Pointtake aside when the floating bar is ready** before starting to keep the recorder in place. **Move recorder aside** also works manually during capture. Use the niri overview (usually **Mod+O**) to return to replay.
 
 Only the dedicated Chrome app window can move. A temporary random title, the Chrome app ID and the focused window ID identify it. If the recorder shares a column with another tile, has its own workspace, lacks focus or no spare workspace exists, it stays put. Avoid rearranging windows during the move. Pointtake makes no changes to niri settings.
-
-A fixed, active PipeWire share can supply bounds automatically for a display and some full-screen or floating windows. For scrolling tiles and tabs, expect a drag. Close the overview and focus the shared app if the guide refuses to open. After scrolling the desktop, check the border again.
 
 ### Optional niri shortcut
 
@@ -45,9 +52,14 @@ Hold the pointer still over the focused share. The shortcut timestamps helper la
 
 ## Without a native bar
 
-Click **Float controls** if offered. Chrome opens a small always-on-top window with elapsed time, mark count, **Save time** and **Stop & save**. For a tab or window, click its mini preview to mark a target. A screen share omits the mini preview to avoid recording a repeating picture. Closing the floating window leaves the recording running. Reopen it from Pointtake or stop sharing in Chrome.
+Choose **Float controls** if offered. Chrome opens a small always-on-top window with elapsed time, mark count, **Save time** and **Stop & save**. Both previews show the same source you chose in Chrome. Moving the controls leaves that choice unchanged.
 
-The main preview also accepts clicks. Use **Show preview** when it’s hidden, preferably on another display for screen capture. If the native bar is missing, check the permissions, GTK setup or macOS installation and stick to one active recording per library for desktop controls.
+- **Tab or window** — Click a target in the mini preview. A numbered ring confirms the location.
+- **Entire screen** — Move the mini window to an unshared display, choose **Show preview** and click a target in the picture. Enlarge the window for finer placement. Choose **Hide preview** before moving it back to avoid recording a repeating picture. With one display, use **Save time** and place the mark in replay.
+
+Closing the mini window leaves recording running. Reopen it with **Float controls**. The screen preview starts hidden each time, including when Chrome doesn’t report the source type. You can show or hide the main preview independently and mark there too.
+
+If the native bar is missing, check the permissions, GTK setup or macOS installation and stick to one active recording per library for desktop controls.
 
 ## Updates and interrupted recordings
 

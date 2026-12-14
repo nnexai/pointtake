@@ -1,6 +1,7 @@
 """Isolated UI check. Only a generated canvas and tone reach MediaRecorder."""
 import json
 import shutil
+import subprocess
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -26,6 +27,8 @@ devices.getDisplayMedia = async options => {
   const draw = () => {
     ctx.fillStyle = '#186588';
     ctx.fillRect(0, 0, canvas.width, canvas.height);
+    ctx.fillStyle = 'white';
+    ctx.fillRect(474, 84, 12, 12);
     if (track.readyState === 'live') setTimeout(draw, 50);
   };
   draw();
@@ -71,6 +74,63 @@ def check_desktop_window(context, url):
     page.close()
 
 
+def float_controls(page, errors):
+    with page.context.expect_page() as popup:
+        page.click("#float")
+    mini = popup.value
+    mini.on("pageerror", lambda e: errors.append(str(e)))
+    mini.wait_for_selector("#stop")
+    expect(page.locator("#float")).to_be_disabled()
+    return mini
+
+
+def check_screen_marks(page, mini, errors):
+    expect(page.locator("#hint")).to_contain_text("another display")
+    expect(mini.locator(".previewHelp")).to_contain_text("repeating image")
+    for width in (260, 300, 390):
+        mini.set_viewport_size({"width": width, "height": 110})
+        assert mini.evaluate("document.body.scrollHeight <= innerHeight && document.body.scrollWidth <= innerWidth")
+    mini.click("#togglePreview")
+    wait_for(mini, "document.querySelector('video').readyState >= 2")
+    assert page.is_visible("#shield")
+    assert page.evaluate("capture.mini.document.querySelector('video').srcObject === capture.screen")
+    mini.close()
+    page.wait_for_selector("#float:enabled")
+    assert page.evaluate("capture.recorder.state === 'recording'")
+    mini = float_controls(page, errors)
+    expect(mini.locator("video")).to_be_hidden()
+    expect(mini.locator(".bar")).to_contain_text("1 mark")
+    for theme in ("dark", "light"):
+        page.evaluate("v => document.documentElement.style.colorScheme = v", theme)
+        expect(mini.locator("html")).to_have_css("color-scheme", theme)
+
+    # Click the white target (480, 90) with bars above/below, then left/right.
+    for width, height in [(320, 400), (560, 230)]:
+        mini.get_by_role("button", name="Show preview").click()
+        mini.set_viewport_size({"width": width, "height": height})
+        video = mini.locator("video")
+        wait_for(mini, "document.querySelector('video').readyState >= 2")
+        box = video.bounding_box()
+        w, h = box["width"], box["height"]
+        if width == 320:
+            assert h > w * 9 / 16 + 20
+            x, y = w * .75, h / 2 - w * 9 / 64
+        else:
+            assert w > h * 16 / 9 + 20
+            x, y = w / 2 + h * 4 / 9, h * .25
+        before = page.evaluate("current.marks.length")
+        video.click(position={"x": 4, "y": 4})
+        assert page.evaluate("current.marks.length") == before
+        video.click(position={"x": x, "y": y})
+        expect(mini.locator(".pin").last).to_have_text(str(before + 1))
+        mark = page.evaluate("current.marks.at(-1)")
+        assert abs(mark["x"] - .75) < .01 and abs(mark["y"] - .25) < .01, mark
+        mini.get_by_role("button", name="Hide preview").click()
+        expect(video).to_be_hidden()
+        assert page.evaluate("capture.screen.active && capture.mic.active")
+    return mini
+
+
 def check(root, page):
     copy_app(root)
     for tool in ("ffmpeg", "ffprobe"):
@@ -97,6 +157,7 @@ def check(root, page):
 
         for source, actual in [("browser", "browser"), ("window", "window"),
                                ("browser", None), ("monitor", "monitor"), ("window", "monitor")]:
+            streams = page.evaluate("streams.length")
             page.evaluate("v => { window.actual = v }", actual)
             page.click(f'[data-surface="{source}"]')
             page.wait_for_selector("#float:visible")
@@ -109,20 +170,23 @@ def check(root, page):
             page.click("#togglePreview")
             assert page.is_visible("#video") == screen
             page.click("#togglePreview")
-            with page.context.expect_page() as popup:
-                page.click("#float")
-            mini = popup.value
-            mini.wait_for_selector("#stop")
+            mini = float_controls(page, errors)
+            count = 1
             if screen:
-                assert not mini.locator("video").count()
+                expect(mini.locator("video")).to_be_hidden()
+                expect(mini.locator("#togglePreview")).to_have_text("Show preview")
                 mini.click("#saveTime")
                 if source == "monitor":
                     mini.click("#saveTime")
+                    count = 2
+                elif source == "window":
+                    mini = check_screen_marks(page, mini, errors)
+                    count = 3
             else:
                 wait_for(mini, "document.querySelector('video').readyState >= 2")
                 mini.click("video")
-            count = 2 if source == "monitor" else 1
             wait_for(page, f"current.marks.length === {count}")
+            assert page.evaluate("streams.length") == streams + 2
             if source == "window" and not screen:
                 mini.close()
                 page.wait_for_selector("#float:enabled")
@@ -150,9 +214,11 @@ def check(root, page):
                 if count == 2:
                     expect(page.locator("#hint")).to_contain_text("place mark 2")
                     page.click("#skip")
+                    count -= 1
                 expect(page.locator("#export")).to_have_text("Export locally")
-                assert page.evaluate("current.marks") == [dict(mark, kind="frame")]
-                expect(page.locator("#marks button")).to_contain_text("Frame 1")
+                assert page.evaluate("current.marks[0]") == dict(mark, kind="frame")
+                assert page.evaluate("current.marks.length") == count
+                expect(page.locator("#marks button").first).to_contain_text("Frame 1")
                 take = root / "library" / page.evaluate("current.id")
             else:
                 assert abs(mark["x"] - .5) < .01 and abs(mark["y"] - .5) < .01
@@ -160,17 +226,39 @@ def check(root, page):
             page.wait_for_selector("#record:enabled")
         # A supplied local transcript lets this check exercise FFmpeg and links
         # without requiring installed speech models.
-        row = dict(start_ms=0, end_ms=3000, text="Sample", marks=[])
+        row = dict(start_ms=0, end_ms=15000, text="Sample", marks=[])
         (take / "transcript-1.json").write_text(json.dumps(dict(segments=[row], engine="small")))
         page.reload()
         open_latest(page)
-        assert page.evaluate("current.surface === 'monitor' && current.marks.length === 1")
+        assert page.evaluate("current.surface === 'monitor' && current.marks.length === 3")
+        marks = page.evaluate("current.marks")
+        page.locator("#marks button").nth(1).click()
+        pin = page.locator("#overlay .pin").first
+        expect(pin).to_have_text("2")
+        assert abs(page.evaluate("video.currentTime") * 1000 - marks[1]["ms"]) < 2
+        bounds = page.locator("#video").bounding_box()
+        scale = min(bounds["width"] / 640, bounds["height"] / 360)
+        ring = pin.bounding_box()
+        for axis, size, offset in [("x", "width", 160), ("y", "height", -90)]:
+            target = bounds[axis] + bounds[size] / 2 + offset * scale
+            assert abs(ring[axis] + ring[size] / 2 - target) < 4
         page.click("#export")
         page.wait_for_selector("#openExport:visible")
         report = json.loads((take / "export/timeline.json").read_text())
-        frame, = report["marks"]
+        frame, *points = report["marks"]
         assert frame["kind"] == "frame" and frame["ms"] == mark["ms"] and frame["segment"] == 1
         assert (take / "export" / frame["image"]).stat().st_size > 0
+        assert len(points) == 2
+        for saved, point in zip(marks[1:], points):
+            assert all(point[k] == saved[k] for k in ("ms", "x", "y")) and point["segment"] == 1
+            # The export's yellow outline should surround the white square.
+            image = take / "export" / point["image"]
+            rgb = subprocess.check_output(["ffmpeg", "-v", "error", "-i", image,
+                                           "-f", "rawvideo", "-pix_fmt", "rgb24", "-"])
+            center = 3 * (90 * 640 + 480)
+            assert min(rgb[center:center + 3]) > 220
+            assert any(r > 200 and g > 150 and b < 100
+                       for r, g, b in (rgb[i:i + 3] for i in range(center - 75, center - 36, 3)))
         assert not errors, errors
 
 
@@ -179,4 +267,4 @@ if __name__ == "__main__":
         browser = pw.chromium.launch(channel="chrome", headless=True)
         check(Path(temp).resolve(), browser.new_context().new_page())
         browser.close()
-        print("Source picker, cancellation, floating preview, stop and replay passed")
+        print("Source picker, cancellation, floating marks, stop, replay and export passed")

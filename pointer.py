@@ -91,10 +91,17 @@ def target(casts):
 
 
 def geometry(window, output, frame):
+    if not window["is_focused"]:
+        raise ValueError
+    return window_bounds(window, output, frame)
+
+
+def window_bounds(window, output, frame):
+    """Caller verifies focus (shortcut) or workspace visibility (bar)."""
     layout = window["layout"]
     w, h = layout["window_size"]
     logical = output["logical"]
-    if w <= 0 or h <= 0 or not window["is_focused"]:
+    if w <= 0 or h <= 0:
         raise ValueError
     if window["is_floating"] and layout.get("tile_pos_in_workspace_view") is not None:
         x, y = layout["tile_pos_in_workspace_view"]

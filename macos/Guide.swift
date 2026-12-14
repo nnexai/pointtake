@@ -18,6 +18,7 @@ final class Guide: NSView {
     let status = NSTextField(labelWithString: "REC")
     let help = NSTextField(labelWithString: "")
     let align = NSButton(title: "Redraw area", target: nil, action: nil)
+    var send: (Data) -> Void = { FileHandle.standardOutput.write($0) }
     var size = [Int]()
     var monitor = false, tab = false, savingTime = false
     var started = 0.0, resumeClock = 0.0
@@ -145,7 +146,7 @@ final class Guide: NSView {
             event["y"] = (p.y - box.minY) / box.height
         }
         if let data = try? JSONSerialization.data(withJSONObject: event) {
-            FileHandle.standardOutput.write(data + [10])
+            send(data + [10])
         }
     }
 
@@ -159,7 +160,7 @@ final class Guide: NSView {
     @objc func stopRecording(_ button: NSButton) {
         button.isEnabled = false
         feedback("Stopping…")
-        FileHandle.standardOutput.write(Data("stop\n".utf8))
+        send(Data("stop\n".utf8))
     }
 
     @objc func reset() { area = nil; arm() }
@@ -273,23 +274,3 @@ final class Guide: NSView {
         }
     }
 }
-
-let app = NSApplication.shared
-app.setActivationPolicy(.accessory)
-guard let screen = NSScreen.main, let first = readLine(),
-      let options = try JSONSerialization.jsonObject(with: Data(first.utf8)) as? [String: Any],
-      let frame = options["frame"] as? [Int] else { exit(1) }
-let guide = Guide(frame: .zero)
-guide.size = frame
-guide.started = (options["started"] as? Double ?? Date().timeIntervalSince1970 * 1000) / 1000
-guide.tab = options["tab"] as? Bool == true
-guide.monitor = options["monitor"] as? Bool == true
-guide.show(on: screen)
-FileHandle.standardOutput.write(Data("ready\n".utf8))
-DispatchQueue.global().async {
-    while let line = readLine(), let message = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any] {
-        DispatchQueue.main.async { guide.receive(message) }
-    }
-    DispatchQueue.main.async { app.terminate(nil) }
-}
-app.run()

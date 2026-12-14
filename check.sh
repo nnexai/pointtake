@@ -7,5 +7,5 @@ python3 -m compileall -q ./*.py tests
 for file in web/*.js; do node --check "$file"; done
 for file in ./*.sh; do sh -n "$file"; done
 if [ "$(uname -s)" = Darwin ]; then
-    swiftc -typecheck controls.swift
+    swiftc -typecheck macos/Guide.swift macos/main.swift
 fi

@@ -18,6 +18,10 @@ jobs:
           "$RUNNER_TEMP/qa/bin/python" -m pip install numpy playwright
           echo "$RUNNER_TEMP/qa/bin" >> "$GITHUB_PATH"
       - run: ./check.sh
+      - name: Exercise floating controls with local AppKit events
+        run: |
+          swiftc macos/Guide.swift tests/macos/main.swift -o "$RUNNER_TEMP/check-controls"
+          "$RUNNER_TEMP/check-controls"
       - name: Check a clean install in a temporary home
         run: |
           export HOME="$RUNNER_TEMP/pointtake-home"
@@ -29,11 +33,13 @@ jobs:
           test -L "$app/whisper-cli"
           test "$app/whisper-cli" -ef "$(command -v whisper-cli)"
           "$app/whisper-cli" --help
-          # Exercise both AppKit layouts and a resize, then disconnect.
+          # Check the installed helper's startup and shutdown over pipes.
           for monitor in true false; do
             printf '%s\n' "{\"frame\":[1280,720],\"monitor\":$monitor}" '{"frame":[960,600]}' |
               "$app/pointtake-mark" | grep -qx ready
           done
+          # Updating an existing app must also work.
+          ./install.sh
       - name: Check the local library and recorder with generated inputs
         run: |
           python tests/library.py

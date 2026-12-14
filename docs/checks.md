@@ -19,7 +19,7 @@ python tests/capture.py
 ```
 
 - **Library** uses a generated clip and a stub file opener. It checks replay, placement, file actions, Trash, Undo, restore after restart, interrupted takes, narrow layouts and theme switching.
-- **Capture** feeds a generated canvas and tone into Chrome’s MediaRecorder. It checks all three source choices, a changed choice in the picker, cancellation, microphone denial, preview visibility, floating controls, closing the mini window, stopping via Chrome, and whole-frame export with a sample transcript. Neither test asks for access to real devices.
+- **Capture** feeds a generated canvas and tone into Chrome’s MediaRecorder. It checks app window sizing, all three source choices, a changed or unreported choice in the picker, cancellation, microphone denial, preview visibility, floating controls, closing the mini window, stopping via Chrome, and whole-frame export with a sample transcript. Neither test asks for access to real devices.
 
 For the installed application on Linux, also install eSpeak NG and run
 
@@ -35,17 +35,22 @@ For [optional models](asr.md), set `POINTTAKE_TEST_ENGINE=parakeet` or `POINTTAK
 
 ## Sample results on Linux
 
-Five one-minute runs used a mostly static interface with moving indicators and twelve synthetic phrases each. All **60 of 60** marks linked to the expected spoken target. Times below are maximum absolute differences in milliseconds. Size is decimal MB. The recording column is the video with microphone audio. The export column includes the text, timeline and images.
+Six one-minute runs used a mostly static interface with moving indicators and twelve synthetic phrases each. All **72 of 72** marks linked to the expected spoken target. Times below are maximum absolute differences in milliseconds. Size is decimal MB. The recording column is the video with microphone audio. The export column includes the text, timeline and images.
 
 | Source and controls | Recording MB/min | Export MB | Mark to speech | Replay ring to speech | Gesture to exported frame | Replay vs export frame |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Chrome tab, preview | 0.771 | 0.320 | 13.44 | 10.45 | 49 | 0 |
-| Chrome tab, shortcut and preview | 0.794 | 0.320 | 32.56 | 44.42 | 77 | 0 |
+| Chrome tab, preview | 0.761 | 0.319 | 15.44 | 13.09 | 34 | 0 |
+| Chrome tab, shortcut and preview | 0.761 | 0.317 | 43.56 | 54.57 | 78 | 0 |
 | Chrome tab, niri floating bar | 0.590 | 0.270 | 19.56 | 28.20 | 77 | 64 |
-| GTK window, floating preview | 0.819 | 0.303 | 13.44 | 10.13 | 51 | 0 |
-| Entire virtual screen, floating Save time | 1.156 | 0.530 | 17.56 | 32.43 | 42 | 0 |
+| GTK window on X11, floating preview | 0.819 | 0.303 | 13.44 | 10.13 | 51 | 0 |
+| Entire X11 screen, floating Save time | 1.156 | 0.530 | 17.56 | 32.43 | 42 | 0 |
+| GTK window on Wayland, floating preview | 1.070 | 0.397 | 19.44 | 19.06 | 65 | 0 |
 
-The last three checks used isolated desktops and simulated input. In nested niri 26.04, the recorder moved to another workspace and the native bar handled six direct marks, six saved times and **Stop & save**. The tab was 864×756. For the other two desktop checks, Chrome captured a native GTK window and a full 1280×720 X11 display with Pointtake minimized and the Chrome controls floating. Saved times were placed in replay. Target clicks left the sample app’s controls untouched.
+The last four checks used isolated desktops and simulated input. Target clicks left the sample app’s controls untouched.
+
+- In nested niri 26.04, the recorder moved to another workspace and the native bar handled six direct marks, six saved times and **Stop & save**. The tab was 864×756.
+- On X11, Chrome captured a native GTK window and a full 1280×720 display with Pointtake minimized and the Chrome controls floating. Saved times were placed in replay.
+- On GNOME Wayland, Chrome and the desktop portal shared the 1366×736 GTK window over PipeWire. Two additional short runs selected each of two virtual displays (1366×768 and 1280×720). Both previews stayed hidden during screen capture. All four saved times exported as whole frames with speech links.
 
 These figures measure synchronization against a waveform and clock. Recognition timestamps can differ by much more. Load, motion, browser version, display size and microphone hardware can affect the results.
 
@@ -56,4 +61,16 @@ These figures measure synchronization against a waveform and clock. Recognition 
 3. Stop from the bar. Confirm it disappears, Chrome stops sharing and Pointtake reaches **Replay**. Listen across each mark, compare the ring with the spoken target and check that **Use whole frame** preserves the unboxed moment. Open the local export and compare each linked picture.
 4. On macOS, check Finder launch, display changes and **Next display** on matching screens. On niri, check the desktop portal, focus, automatic workspace move and its opt-out. On other desktops, close and reopen **Float controls** while recording the sample.
 
-The manual [macOS build check](../.github/workflows/macos.yml) runs the fast checks, installs into a temporary home, starts both AppKit layouts with sample dimensions and runs the isolated Chrome checks. Real MacBook permissions and picker behavior, physical microphones, multiple physical displays and live Wayland portal sharing need hardware checks. The [original macOS patch report](https://github.com/nnexai/pointtake/issues/1) describes separate Apple Silicon tests of that version.
+## macOS verification
+
+The manual [macOS build check](https://github.com/nnexai/pointtake/actions/workflows/macos.yml) runs the fast checks, installs and updates the app in a temporary home, checks the Homebrew link, exercises the installed helper over pipes and runs the isolated Chrome checks. A separate AppKit test drives the buttons and sends synthetic events directly to the guide. It checks alignment, coordinate conversion, the press timestamp, moving the instructions, acknowledgements, cancellation and stopping.
+
+To run just that test in a graphical macOS session, use the commands below. The guide briefly covers the display. It captures no media.
+
+```sh
+build=$(mktemp -d)
+swiftc macos/Guide.swift tests/macos/main.swift -o "$build/check-controls"
+"$build/check-controls"
+```
+
+MacBook permissions and picker behavior, physical microphones, multiple physical displays and niri’s own PipeWire picker still need hardware checks. The [original macOS patch report](https://github.com/nnexai/pointtake/issues/1) describes separate Apple Silicon tests of that version.

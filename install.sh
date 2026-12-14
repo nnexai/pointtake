@@ -29,7 +29,7 @@ PY
 }
 
 if [ "$os" = Darwin ]; then
-    swiftc -O controls.swift -o "$tmp/pointtake-mark"
+    swiftc -O macos/Guide.swift macos/main.swift -o "$tmp/pointtake-mark"
 fi
 if [ "$os" = Darwin ] && cli=$(command -v whisper-cli); then
     if [ "$cli" != "$app/whisper-cli" ]; then

@@ -162,6 +162,6 @@ def check(root, page):
 if __name__ == "__main__":
     with TemporaryDirectory() as temp, sync_playwright() as pw:
         browser = pw.chromium.launch(channel="chrome", headless=True)
-        check(Path(temp), browser.new_context(color_scheme=None).new_page())
+        check(Path(temp).resolve(), browser.new_context(color_scheme=None).new_page())
         browser.close()
         print("Library, restart, file actions and theme switching passed")

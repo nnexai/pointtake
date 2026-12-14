@@ -1,4 +1,4 @@
-"""Recording-scoped niri controls and one-shot shortcut helper."""
+"""Recording-scoped desktop controls and one-shot shortcut helper."""
 import json
 import os
 import re
@@ -54,6 +54,8 @@ def binding(config, layout):
 
 
 def instructions():
+    if sys.platform == "darwin":
+        return 'Run pointtake --mark-time from Shortcuts to place a mark later.'
     if not os.environ.get('NIRI_SOCKET'):
         return ''
     config = Path(os.environ.get('XDG_CONFIG_HOME', Path.home() / '.config')) / 'niri/config.kdl'
@@ -154,13 +156,41 @@ def resize(take, frame):
         panel.send(json.dumps({"frame": frame}).encode())
 
 
-def launch_panel(source, frame, tab):
-    parent, child = socket.socketpair(type=socket.SOCK_SEQPACKET)
-    with child:
-        process = subprocess.Popen(
-            ["/usr/bin/python3", Path(__file__).with_name("controls.py")],
-            stdin=child, env=dict(os.environ, GDK_BACKEND="wayland", GSK_RENDERER="cairo"))
-    parent.send(json.dumps({"source": source, "frame": frame, "tab": tab}).encode())
+class MacPanel:
+    """macOS lacks Unix SOCK_SEQPACKET. One outstanding mark, one line per message."""
+    def __init__(self):
+        self.process = subprocess.Popen([Path(__file__).with_name("pointtake-mark")],
+                                        stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+
+    def fileno(self):
+        return self.process.stdout.fileno()
+
+    def send(self, packet):
+        self.process.stdin.write(packet + b"\n")
+        self.process.stdin.flush()
+
+    def recv(self, size):
+        return self.process.stdout.readline(size).rstrip(b"\n")
+
+    def close(self):
+        self.process.stdin.close()
+        self.process.stdout.close()
+
+
+def launch_panel(source, frame, tab, monitor):
+    if sys.platform == "darwin":
+        parent = MacPanel()
+        process = parent.process
+    else:
+        parent, child = socket.socketpair(type=socket.SOCK_SEQPACKET)
+        with child:
+            process = subprocess.Popen(
+                ["/usr/bin/python3", Path(__file__).with_name("controls.py")],
+                stdin=child, env=dict(os.environ, GDK_BACKEND="wayland", GSK_RENDERER="cairo"))
+    options = {"source": source, "frame": frame, "tab": tab}
+    if monitor:
+        options["monitor"] = True
+    parent.send(json.dumps(options).encode())
     return parent, process
 
 
@@ -206,10 +236,12 @@ def serve(handler, path, request, take=None):
             handler.send_header("Content-Type", "application/x-ndjson")
             handler.end_headers()
             mode = "time" if not source else "display" if isinstance(source[1], str) else "window"
-            send({"ready": mode})
-            if take and os.environ.get("WAYLAND_DISPLAY") and os.environ.get("NIRI_SOCKET"):
+            monitor = sys.platform == "darwin" and request.get("monitor") is True
+            send({"ready": "screen" if monitor else mode})
+            if take and (sys.platform == "darwin" or
+                         (os.environ.get("WAYLAND_DISPLAY") and os.environ.get("NIRI_SOCKET"))):
                 try:
-                    panel, process = launch_panel(source, frame, request.get("tab") is True)
+                    panel, process = launch_panel(source, frame, request.get("tab") is True, monitor)
                     panels[take] = panel
                 except OSError:
                     send({"panel": False})
@@ -230,6 +262,9 @@ def serve(handler, path, request, take=None):
                         if packet == b"ready":
                             send({"panel": True})
                             continue
+                        if packet == b"stop":
+                            send({"stop": True})
+                            return
                         event = json.loads(packet)
                         output = event.pop("output")
                         size = event.pop("frame")
@@ -387,6 +422,9 @@ def overlay(bounds, submit):
 
 
 def notify(message):
+    if sys.platform == "darwin":
+        print(message)
+        return
     try:
         subprocess.run(["notify-send", "-a", "Pointtake", "-t", "3200", "Pointtake", message],
                        timeout=2, check=True)
@@ -410,7 +448,7 @@ def main():
     except (FileNotFoundError, ConnectionRefusedError):
         message = "No shortcut session. Start recording or check Pointtake’s hint and restart after updates."
     except (OSError, ValueError, KeyError, TypeError):
-        message = "Check niri, sharing and focus. Use the preview if the source changed."
+        message = "Check sharing and focus. Use the preview if the source changed."
     notify(message)
     return 1
 

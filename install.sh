@@ -1,12 +1,17 @@
 #!/bin/sh
 set -eu
 cd "$(dirname "$0")"
+os=$(uname -s)
+if [ "$os" = Darwin ]; then
+    export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
+fi
 app="$HOME/.local/opt/pointtake"
 bin="$HOME/.local/bin"
 mkdir -p "$app/web" "$bin"
 for tool in python3 ffmpeg ffprobe curl; do
     command -v "$tool" >/dev/null || { echo "Install $tool first." >&2; exit 1; }
 done
+python3 -c 'import sys; sys.version_info >= (3, 10) or sys.exit("Install Python 3.10 or newer.")'
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 
@@ -22,7 +27,10 @@ if digest.hexdigest() != sys.argv[2]:
 PY
 }
 
-if [ ! -x "$app/whisper-cli" ]; then
+if [ "$os" = Darwin ] && command -v whisper-cli >/dev/null; then
+    ln -sf "$(command -v whisper-cli)" "$app/whisper-cli"
+elif [ ! -x "$app/whisper-cli" ]; then
+    command -v cmake >/dev/null || { echo "Install whisper.cpp or CMake first." >&2; exit 1; }
     curl -fsSL --retry 3 https://codeload.github.com/ggml-org/whisper.cpp/tar.gz/refs/tags/v1.9.6 -o "$tmp/src.tgz"
     verify "$tmp/src.tgz" 7ab15dc88022d2425ad94dcffd8abbf1b6d7018089b4e48d6b40780738e0b445
     tar -xf "$tmp/src.tgz" -C "$tmp"
@@ -44,14 +52,25 @@ install -m 644 pointtake.py media.py pointer.py controls.py workspace.py "$app/"
 install -m 644 web/* "$app/web/"
 cat > "$bin/pointtake" <<'LAUNCH'
 #!/bin/sh
-export PATH="$PATH:/opt/homebrew/bin:/usr/local/bin"
+python=python3
+if [ "$(uname -s)" = Darwin ]; then
+    export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
+else
+    python=/usr/bin/python3
+fi
 if [ "${1:-}" = --mark ] || [ "${1:-}" = --mark-time ]; then
-    exec /usr/bin/python3 "$HOME/.local/opt/pointtake/pointer.py" "$1"
+    exec "$python" "$HOME/.local/opt/pointtake/pointer.py" "$1"
 fi
 exec python3 "$HOME/.local/opt/pointtake/pointtake.py" "$@"
 LAUNCH
 chmod 755 "$bin/pointtake"
-if [ "$(uname -s)" = Linux ]; then
+if [ "$os" = Darwin ]; then
+    swiftc -O controls.swift -o "$tmp/pointtake-mark"
+    install -m 755 "$tmp/pointtake-mark" "$app/"
+    mkdir -p "$HOME/Applications"
+    osacompile -o "$HOME/Applications/Pointtake.app" -e 'do shell script "\"$HOME/.local/bin/pointtake\" </dev/null >/dev/null 2>&1 &"'
+    echo "Open Pointtake from ~/Applications or Spotlight."
+elif [ "$os" = Linux ]; then
     mkdir -p "$HOME/.local/share/applications"
     cat > "$HOME/.local/share/applications/pointtake.desktop" <<DESKTOP
 [Desktop Entry]

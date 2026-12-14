@@ -1,13 +1,13 @@
 # Pointtake
 
-Record a narrated walkthrough of a desktop window or browser tab. Mark a control from the preview or use the floating Mark button on niri. Play it back with timed marks, transcribe speech on its own or export a transcript with linked screenshots. Capture, processing and storage stay on your computer.
+Record a narrated walkthrough of a desktop window or browser tab. Mark a control from the preview or use the floating Mark button on macOS or niri. Play it back with timed marks, transcribe speech on its own or export a transcript with linked screenshots. Capture, processing and storage stay on your computer.
 
 ## Install
 
-Use current Google Chrome, Python 3.10+, FFmpeg with ffprobe, curl, tar, CMake, Make and a C++17 compiler. Install Chrome separately. For Linux window sharing on Wayland, enable PipeWire and the screen-sharing portal for your desktop. Tab capture can work even when window sharing is unavailable.
+Use current Google Chrome, Python 3.10+, FFmpeg with ffprobe and curl. Install Chrome separately. Building Whisper from source also needs tar, CMake, Make and a C++17 compiler. For Linux window sharing on Wayland, enable PipeWire and the screen-sharing portal for your desktop. Tab capture can work even when window sharing is unavailable.
 
 - Fedora example — `sudo dnf install python3 ffmpeg-free curl tar cmake make gcc-c++ xdg-utils`
-- macOS **untested** — install Xcode Command Line Tools, then `brew install python ffmpeg cmake`. Allow Chrome under System Settings → Privacy & Security → Microphone and Screen & System Audio Recording. Restart Chrome if prompted.
+- macOS: install Xcode Command Line Tools with `xcode-select --install`, then `brew install python ffmpeg whisper.cpp`. Allow Chrome under System Settings → Privacy & Security → Microphone and Screen & System Audio Recording. Restart Chrome if prompted.
 
 Download and unpack the source or clone the repository. From its top-level directory, run
 
@@ -16,13 +16,13 @@ Download and unpack the source or clone the repository. From its top-level direc
 ~/.local/bin/pointtake
 ```
 
-The installer builds [whisper.cpp](https://github.com/ggml-org/whisper.cpp) v1.9.6 and downloads the [multilingual small model](https://huggingface.co/ggerganov/whisper.cpp) (~488 MB). It checks both SHA-256 digests and installs the app under `~/.local/opt/pointtake`. Internet access is needed for setup only. Run the installer again to refresh the app files. Stop an existing server first.
+On macOS the installer links the installed `whisper-cli` and creates `~/Applications/Pointtake.app`. Without that CLI, or on Linux, it builds [whisper.cpp](https://github.com/ggml-org/whisper.cpp) v1.9.6 from verified source. It downloads and verifies the [multilingual small model](https://huggingface.co/ggerganov/whisper.cpp) (~488 MB) and installs the app under `~/.local/opt/pointtake`. Internet access is needed for setup only. Run the installer again to refresh the app files. Stop an existing server first.
 
 For additional local models, see [Parakeet and Whisper Turbo setup and the German and English speech comparison](docs/asr.md). Whisper small stays installed as the fallback.
 
 ## Record and review
 
-1. Launch **Pointtake** from the Linux application menu or run `~/.local/bin/pointtake`.
+1. Launch **Pointtake** from Spotlight on macOS, the Linux application menu or `~/.local/bin/pointtake`.
 2. Select **Record**, share just the intended window or tab, then allow the default microphone. Wait for **Recording · Mic** and check the level meter. The app records microphone narration only. Use headphones to avoid feedback.
 3. On niri, choose **Move recorder aside**, focus your app and click [floating Mark](#floating-mark). If prompted, drag around the entire shared window or just the page for a tab. Check the border and click the target as you speak. Return via the niri overview → Pointtake. On any desktop, you can also click the recorder’s live preview to mark targets. Avoid resizing the source or minimizing it while recording.
 4. Choose **Stop & save** or stop sharing in Chrome. Wait for **Replay**. Use the player controls to seek or choose a mark to pause there. A numbered ring appears for 1.8 seconds per mark. The marks are a separate layer, visible in Pointtake.
@@ -40,7 +40,21 @@ Choose **Saved recordings** to switch takes. The menu shows local date and time,
 
 An active recording is protected across tabs. Stop and save in the original tab. If that tab crashed and the recording still appears in use, finish any other recordings, transcriptions and exports, then restart the **server** (reopening a tab alone does not reset protection). You can then recover saved chunks or move the interrupted take to Trash.
 
-The interface follows Chrome’s light or dark preference. On Linux an explicit desktop portal preference takes priority when available via `gdbus`, checked about every five seconds. No desktop settings are changed. macOS appearance, file opening and exclusive rename remain untested.
+The interface follows Chrome’s light or dark preference. On Linux an explicit desktop portal preference takes priority when available via `gdbus`, checked about every five seconds. No desktop settings are changed.
+
+## Floating Mark on macOS
+
+For an **entire screen**, click **Mark**, then click your target. No drag is needed. If several displays match the recording shape, use **Next display** to put the bar on the shared one first.
+
+For a **window or tab**, switch to the shared app. Drag the floating bar by its background to the display with the shared picture. Click **Mark** and drag around the whole shared window, or just the page for a tab. Check the yellow border, then click the target.
+
+The guide intercepts the target click. Wait for **Mark saved**. Right-click to cancel or wait 15 seconds.
+
+Choose **Stop & save** on the floating bar to finish without switching back to Chrome. Keep the Pointtake tab open until it shows **Replay**.
+
+Chrome does not tell the panel which window or tab you chose. Use **Redraw area** after moving it. A change in video size clears the alignment. Keep the picture on one display. Sharing a whole display can record the panel and guide too.
+
+For an optional keyboard shortcut, create a **Run Shell Script** action in Shortcuts with `~/.local/bin/pointtake --mark-time` and assign a key combination. This saves only the time. Choose **Place** in replay for the position. The installer does not change key bindings.
 
 ## Move the recorder aside on niri
 
@@ -100,7 +114,7 @@ The launcher serves the UI on a random IPv4 loopback port with a private session
 
 - Chrome requests at most 1920×1080 at 15 fps. WebM uses VP9 (VP8 fallback) and Opus with targets of 1.1 Mbit/s video and 48 kbit/s audio. Size varies with motion. Small text and fast motion can lose detail.
 - Keep the tab awake and the server running. Media chunks are saved about once a second. Stopping builds a seek index without re-encoding. An interrupted take may offer **Recover recording**. Use that only after capture stops. Missing final chunks, a very short take or a full disk can prevent recovery. Leave room for a second copy during finalization and temporary PCM audio during transcription.
-- Tested on Linux using an isolated Chrome tab and a synthetic microphone. Physical microphone quality, the desktop window picker, macOS and other browsers remain unverified.
+- Physical microphone quality, the desktop window picker and other browsers remain unverified.
 
 ## Floating Mark verification
 

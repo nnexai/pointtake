@@ -158,7 +158,7 @@ async function libraryView(id) {
     library.title = take ? title(take) : 'Saved recordings';
     if (!take) {
       $('status').textContent = 'Ready';
-      $('hint').textContent = 'On niri, choose Move recorder aside after recording starts.';
+      $('hint').textContent = 'Share only the window or tab you want to record.';
       return;
     }
     library.value = take.id;
@@ -228,19 +228,21 @@ window.addEventListener('focus', showBinding);
 showBinding();
 
 function markHint(c) {
-  const advice = c.panel === false ? 'Floating Mark unavailable. Check Wayland and GTK4 Layer Shell.' :
+  const advice = c.panel === false ? 'Floating Mark unavailable. Check your desktop setup.' :
+    c.panel && c.mode === 'screen' ? 'Click Mark on the shared display, then click your target. Wait for Mark saved.' :
     c.panel ? 'Click Mark over the shared app. If asked, drag around ' +
       (c.tab ? 'the page without browser controls' : 'the entire shared picture') +
       ' so marks land accurately. Check the border, then click your target. Wait for Mark saved.' :
       'Starting floating Mark…';
-  $('hint').textContent = advice + (c.mode === 'display' ? ' Display capture includes feedback.' : '') +
-    (c.panel && c.resized ? ' If the border is wrong, choose Redraw area.' : '') + ' Or click the preview.';
+  $('hint').textContent = advice + (c.monitor ? ' Display capture includes feedback.' : '') +
+    (c.panel && !c.monitor && c.resized ? ' If the border is wrong, choose Redraw area.' : '') + ' Or click the preview.';
 }
 
 async function listen(c, idle) {
   const track = c.screen.getVideoTracks()[0];
   const scope = track.getSettings().displaySurface;
   c.tab = scope === 'browser';
+  c.monitor = scope === 'monitor';
   const locate = ['window', 'monitor'].includes(scope) && await idle;
   if (!await showBinding() || c.stopping) return;
   const controller = c.pointer = new AbortController();
@@ -264,7 +266,8 @@ async function listen(c, idle) {
   video.addEventListener('resize', resized);
   try {
     const response = await fetch(base + c.take.id + '/points', {
-      method: 'POST', body: JSON.stringify({frame: [width, height], locate, tab: c.tab}), signal: controller.signal
+      method: 'POST', body: JSON.stringify({frame: [width, height], locate, tab: c.tab, monitor: c.monitor}),
+      signal: controller.signal
     });
     if (!response.ok) return;
     const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
@@ -275,7 +278,8 @@ async function listen(c, idle) {
       const lines = (buffer + value).split('\n');
       buffer = lines.pop();
       for (const line of lines) {
-        const {ready, at, x, y, token, panel, aligned} = JSON.parse(line);
+        const {ready, at, x, y, token, panel, aligned, stop: stopRequested} = JSON.parse(line);
+        if (stopRequested) return stop(c);
         if (panel !== undefined) {
           c.panel = panel;
           if (panel && c.resized) updateBounds();
@@ -289,8 +293,12 @@ async function listen(c, idle) {
           continue;
         }
         const ms = at - c.epoch;
-        if (track.muted || track.readyState !== 'live' || c.stopping ||
-            ms < 0 || Math.abs(ms - (performance.now() - c.start)) > 1500) continue;
+        if (track.readyState !== 'live' || c.stopping) continue;
+        if (track.muted || ms < 0 || Math.abs(ms - (performance.now() - c.start)) > 1500) {
+          error(track.muted ? 'Mark not saved. The shared picture is paused.' :
+            'Mark not saved. The click arrived too late. Try again.');
+          continue;
+        }
         resized();
         const stale = aligned ? aligned[0] !== size[0] || aligned[1] !== size[1] : c.resized;
         if (stale || x === undefined) addMark(c, ms, undefined, undefined, token);

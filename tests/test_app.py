@@ -83,6 +83,20 @@ class LocalServerTests(unittest.TestCase):
         self.request("/test/../info.json", code=404)
         self.assertFalse(list(self.root.iterdir()))
 
+    def test_shortcut_requires_session_and_an_unfinished_take(self):
+        take = json.loads(self.request("/test/new", b""))
+        path = "/test/" + take["id"] + "/points"
+        with patch.object(app.pointer, "niri", return_value=[[]]) as ipc:
+            self.request(path, "[640,480]", 403, Origin="http://example.org")
+            self.request(path, "null", 400)
+            self.request(path, "[640,0]", 400)
+            ipc.assert_not_called()
+            self.request(path, "[640,480]", 400)
+            self.assertFalse((self.root / "pointer.sock").exists())
+            (self.root / take["id"] / "take.webm").touch()
+            self.request(path, "[640,480]", 404)
+            ipc.assert_called_once_with("Casts")
+
     def test_incremental_save_recovery_and_seek(self):
         take = json.loads(self.request("/test/new", b""))
         folder = self.root / take["id"]
@@ -105,3 +119,17 @@ class LocalServerTests(unittest.TestCase):
         self.request(path + "take.webm", code=416, Range="bytes=7-")
         self.request(path + "chunk", b"ghi", 400)
         self.assertEqual(self.request(path + "take.webm"), b"abcdef")
+
+    def test_export_engine_selection_and_preserving_previous_export(self):
+        self.assertIn("small", json.loads(self.request("/test/engines"))["choices"])
+        take = json.loads(self.request("/test/new", b""))
+        folder = self.root / take["id"]
+        path = "/test/" + take["id"] + "/export"
+        (folder / "take.webm").touch()
+        self.request(path, b"/some/path", 400)
+        with patch.object(media, "export") as export:
+            self.request(path, b"turbo")
+            export.assert_called_once_with(folder, [], "turbo")
+            (folder / "export").mkdir()
+            self.request(path, b"parakeet")
+            export.assert_called_once()

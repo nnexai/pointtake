@@ -353,12 +353,19 @@ def run(root, count):
                   return video.currentTime*1000
                 }""")
                 )
+            engine = os.environ.get("POINTTAKE_TEST_ENGINE")
+            if engine:
+                ui.select_option("#engine", engine)
             ui.click("#export")
             ui.wait_for_selector("#transcript:visible, #error:visible", timeout=240000)
             assert not ui.locator("#error").is_visible()
             print("restart, replay and export passed", flush=True)
         browser.close()
-    analyse(next(home.glob("*/take.webm")).parent, cues, clicks, replay, shown)
+    take = next(home.glob("*/take.webm")).parent
+    if engine:
+        report = json.loads((take / "export/timeline.json").read_text())
+        assert report["engine"] == report["requested_engine"] == engine
+    analyse(take, cues, clicks, replay, shown)
 
 
 if __name__ == "__main__":

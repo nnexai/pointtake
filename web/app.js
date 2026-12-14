@@ -23,7 +23,7 @@ function error(text = '') {
 
 function lock(value) {
   busy = value;
-  for (const id of ['record', 'library', 'recover', 'export', 'folder']) $(id).disabled = busy;
+  for (const id of ['record', 'library', 'recover', 'export', 'engine', 'folder']) $(id).disabled = busy;
 }
 
 function time(ms) {
@@ -124,7 +124,7 @@ function reset(take) {
   $('overlay').replaceChildren();
   lastPins = undefined;
   $('clock').textContent = $('size').textContent = '';
-  $('export').hidden = $('folder').hidden = $('recover').hidden = $('transcript').hidden = true;
+  $('model').hidden = $('export').hidden = $('folder').hidden = $('recover').hidden = $('transcript').hidden = true;
   listMarks();
 }
 
@@ -159,13 +159,23 @@ async function libraryView(id) {
     $('size').textContent = (take.size / 1e6).toFixed(2) + ' MB';
     $('hint').textContent = 'Select a timestamp to jump to it.';
     $('export').hidden = take.exported;
-    if (take.exported) {
-      const {segments} = await api(take.id + '/export/timeline.json');
+    if (!take.exported) {
+      const models = await api('engines');
+      const select = $('engine');
+      const previous = select.value;
+      select.replaceChildren(...Object.entries(models.choices).map(([key, label]) => new Option(label, key)));
+      select.value = models.choices[previous] ? previous : models.default;
+      $('model').hidden = select.length < 2;
+    } else {
+      const {segments, engine, requested_engine: requested} = await api(take.id + '/export/timeline.json');
       $('speech').replaceChildren();
       for (const s of segments) row($('speech'), s.start_ms, s.text);
       if (!segments.length) $('speech').textContent = 'No speech detected.';
       $('transcript').hidden = false;
-      $('hint').textContent = 'Export saved locally. Open the folder for linked screenshots and text.';
+      const name = {small: 'Whisper small', turbo: 'Whisper Turbo', parakeet: 'Parakeet v3'};
+      $('hint').textContent = engine && requested && requested !== engine
+        ? name[requested] + ' failed. Export saved with ' + name[engine] + '.'
+        : 'Export saved locally' + (name[engine] ? ' with ' + name[engine] : '') + '. Open the folder for images and text.';
     }
   } catch {
     error('Cannot load the local library. Relaunch Pointtake.');
@@ -181,19 +191,68 @@ function enqueue(c, action, data) {
   });
 }
 
+function addMark(c, ms, x, y) {
+  const mark = {ms: Math.round(ms), x, y};
+  c.take.marks.push(mark);
+  enqueue(c, 'mark', JSON.stringify(mark));
+  listMarks();
+}
+
+async function listen(c, idle) {
+  const hint = $('hint');
+  const track = c.screen.getVideoTracks()[0];
+  const scope = track.getSettings().displaySurface;
+  if (!['window', 'monitor'].includes(scope) || !await idle || c.stopping) return;
+  const controller = c.pointer = new AbortController();
+  const width = video.videoWidth, height = video.videoHeight;
+  const resized = () => {
+    if (video.videoWidth !== width || video.videoHeight !== height) controller.abort();
+  };
+  video.addEventListener('resize', resized);
+  try {
+    const response = await fetch(base + c.take.id + '/points', {
+      method: 'POST', body: JSON.stringify([width, height]), signal: controller.signal
+    });
+    if (!response.ok) return;
+    const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
+    let buffer = '';
+    while (true) {
+      const {value, done} = await reader.read();
+      if (done || controller.signal.aborted) break;
+      const lines = (buffer + value).split('\n');
+      buffer = lines.pop();
+      for (const line of lines) {
+        const {ready, at, x, y} = JSON.parse(line);
+        if (ready) {
+          hint.textContent = 'Use your niri mark shortcut over the focused full-screen window, or click here in the preview.';
+          continue;
+        }
+        const ms = at - c.epoch;
+        if (track.muted || ms < 0 || Math.abs(ms - (performance.now() - c.start)) > 1500 ||
+            !(x >= 0 && x < 1 && y >= 0 && y < 1)) continue;
+        addMark(c, ms, x, y);
+      }
+    }
+  } catch {
+    // The shortcut is optional. Losing it must never interrupt the recording.
+  } finally {
+    controller.abort();
+    video.removeEventListener('resize', resized);
+    if (capture === c && !c.stopping) hint.textContent = 'Click the picture to mark what you mean.';
+  }
+}
+
 video.onclick = event => {
   const c = capture;
   if (!c || c.recorder?.state !== 'recording') return;
   const {w, h, left, top} = picture();
   const x = (event.offsetX - left) / w, y = (event.offsetY - top) / h;
   if (!(x >= 0 && x <= 1 && y >= 0 && y <= 1)) return;
-  const mark = {ms: Math.round(performance.now() - c.start), x, y};
-  c.take.marks.push(mark);
-  enqueue(c, 'mark', JSON.stringify(mark));
-  listMarks();
+  addMark(c, performance.now() - c.start, x, y);
 };
 
 function release(c) {
+  c.pointer?.abort();
   for (const stream of [c.screen, c.mic]) stream?.getTracks().forEach(t => t.stop());
   c.context?.close();
   $('stage').classList.remove('live');
@@ -230,6 +289,7 @@ async function record() {
   const previous = current?.id;
   try {
     $('status').textContent = 'Choose a window or tab…';
+    const idle = api('shortcut').catch(() => false);
     c.screen = await navigator.mediaDevices.getDisplayMedia({
       video: {frameRate: {ideal: 15, max: 15}, width: {max: 1920}, height: {max: 1080}},
       audio: false, selfBrowserSurface: 'exclude', surfaceSwitching: 'exclude'
@@ -266,6 +326,7 @@ async function record() {
     recorder.ondataavailable = e => { if (e.data.size) enqueue(c, 'chunk', e.data); };
     recorder.onstop = () => finish(c);
     recorder.onerror = () => { error('Capture ended unexpectedly. Check the saved recording.'); stop(c); };
+    c.epoch = Date.now();
     c.start = performance.now();
     recorder.start(1000);
     tick();
@@ -274,6 +335,7 @@ async function record() {
     $('stop').hidden = $('meter').hidden = false;
     $('status').textContent = 'Recording · Mic';
     $('hint').textContent = 'Click the picture to mark what you mean.';
+    listen(c, idle);
   } catch {
     release(c);
     capture = null;
@@ -292,7 +354,7 @@ for (const [id, action] of [['export', 'export'], ['recover', 'finish']]) {
     lock(true);
     $('status').textContent = id === 'export' ? 'Transcribing locally…' : 'Recovering…';
     try {
-      await api(current.id + '/' + action, '');
+      await api(current.id + '/' + action, id === 'export' ? $('engine').value : '');
     } catch {
       error(id === 'export' ? 'Export failed. Check FFmpeg, Whisper and available space.' :
         'Cannot recover this recording. It may be too short or missing media.');

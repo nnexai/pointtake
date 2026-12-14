@@ -1,7 +1,9 @@
 """Local processing. All times in the public files are milliseconds."""
 import bisect
+import hashlib
 import html
 import json
+import os
 import subprocess
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -28,17 +30,66 @@ def finalize(folder):
     source.unlink()
 
 
-def transcribe(video, temp):
-    wav = temp / "audio.wav"
-    # Preserve the mic's initial offset relative to the video.
-    ffmpeg("-i", video, "-vn", "-af", "aresample=16000:async=1:first_pts=0",
-           "-ac", "1", "-ar", "16000", wav)
-    run(APP / "whisper-cli", "-m", APP / "ggml-small.bin", "-l", "auto",
+TURBO = "ggml-large-v3-turbo-q5_0.bin"
+TURBO_SHA256 = "394221709cd5ad1f40c46e6031ca61bce88931e6e088c188294c6d5a55ffa7e2"
+
+
+def parakeet_root():
+    configured = Path(os.environ.get("POINTTAKE_PARAKEET", ""))
+    return configured if configured.is_absolute() else APP.parent / "pointtake-parakeet"
+
+
+def engines():
+    root = parakeet_root()
+    choices = {"small": "Whisper small"}
+    if (root / "env/bin/python").is_file() and (root / "parakeet.py").is_file():
+        choices["parakeet"] = "Parakeet v3"
+    if (APP / TURBO).is_file():
+        choices["turbo"] = "Whisper Turbo"
+    default = "parakeet" if (Path(os.environ.get("POINTTAKE_PARAKEET", "")).is_absolute()
+                            and "parakeet" in choices) else "small"
+    return {"choices": choices, "default": default}
+
+
+def verify_turbo(path):
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for block in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(block)
+    if digest.hexdigest() != TURBO_SHA256:
+        raise ValueError("Turbo checksum mismatch")
+
+
+def whisper(wav, temp, model):
+    run(APP / "whisper-cli", "-m", model, "-l", "auto",
         "-ml", "56", "-sow", "-oj", "-of", temp / "speech", "-f", wav)
     raw = json.loads((temp / "speech.json").read_text())
     return [{"start_ms": row["offsets"]["from"], "end_ms": row["offsets"]["to"],
              "text": row["text"].strip(), "marks": []}
             for row in raw["transcription"] if row["text"].strip()]
+
+
+def transcribe(video, temp, engine):
+    wav = temp / "audio.wav"
+    # Preserve the mic's initial offset relative to the video.
+    ffmpeg("-i", video, "-vn", "-af", "aresample=16000:async=1:first_pts=0",
+           "-ac", "1", "-ar", "16000", wav)
+    try:
+        if engine == "turbo":
+            verify_turbo(APP / TURBO)
+            return whisper(wav, temp, APP / TURBO), engine
+        if engine == "parakeet":
+            root = parakeet_root()
+            rows = json.loads(run(root / "env/bin/python", "-I", root / "parakeet.py", wav))
+            if isinstance(rows, list) and all(
+                    isinstance(r, dict) and isinstance(r.get("text"), str)
+                    and type(r.get("start_ms")) is int and type(r.get("end_ms")) is int
+                    and 0 <= r["start_ms"] <= r["end_ms"] and r.get("marks") == []
+                    for r in rows):
+                return rows, engine
+    except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError, AttributeError):
+        pass  # The report identifies the fallback engine if an optional model fails.
+    return whisper(wav, temp, APP / "ggml-small.bin"), "small"
 
 
 def timestamp(ms):
@@ -91,8 +142,9 @@ def link_marks(rows, marks):
                 mark["segment"] = index + 1
 
 
-def write_report(dest, rows, marks, overview):
-    report = {"segments": rows, "marks": marks, "overview": overview}
+def write_report(dest, rows, marks, overview, engine="small", requested="small"):
+    report = {"segments": rows, "marks": marks, "overview": overview,
+              "engine": engine, "requested_engine": requested}
     (dest / "timeline.json").write_text(json.dumps(report, indent=2, ensure_ascii=False))
     lines = ["# Walkthrough", "", "## Speech", ""]
     for i, row in enumerate(rows, 1):
@@ -112,11 +164,11 @@ def write_report(dest, rows, marks, overview):
     (dest / "walkthrough.md").write_text("\n".join(lines) + "\n")
 
 
-def export(folder, marks):
+def export(folder, marks, requested):
     video = folder / "take.webm"
     with TemporaryDirectory(dir=folder) as tmp:
         temp = Path(tmp)
-        rows = transcribe(video, temp)
+        rows, engine = transcribe(video, temp, requested)
         times = frame_times(video)
         dest = temp / "export"
         dest.mkdir()
@@ -130,5 +182,5 @@ def export(folder, marks):
             ms = select_frame(times, times[-1] // 2)
             overview = {"image": "overview.jpg", "frame_ms": ms}
             screenshot(video, dest / overview["image"], ms, None)
-        write_report(dest, rows, marks, overview)
+        write_report(dest, rows, marks, overview, engine, requested)
         dest.rename(folder / "export")

@@ -40,11 +40,14 @@ else
     verify "$app/$model" "$checksum"
 fi
 
-install -m 644 pointtake.py media.py "$app/"
+install -m 644 pointtake.py media.py pointer.py "$app/"
 install -m 644 web/* "$app/web/"
 cat > "$bin/pointtake" <<'LAUNCH'
 #!/bin/sh
 export PATH="$PATH:/opt/homebrew/bin:/usr/local/bin"
+if [ "${1:-}" = --mark ]; then
+    exec /usr/bin/python3 "$HOME/.local/opt/pointtake/pointer.py"
+fi
 exec python3 "$HOME/.local/opt/pointtake/pointtake.py" "$@"
 LAUNCH
 chmod 755 "$bin/pointtake"

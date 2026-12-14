@@ -17,6 +17,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import media
+import pointer
 
 ROOT = Path(os.environ.get("POINTTAKE_HOME", Path.home() / ".local/share/pointtake")).resolve()
 WEB = Path(__file__).resolve().parent / "web"
@@ -67,9 +68,12 @@ def byte_range(header, size):
 def change(folder, action, body):
     if (folder / "take.webm").exists():
         if action == "export":
+            requested = body.decode() if body else media.engines()["default"]
+            if requested not in ("small", "turbo", "parakeet"):
+                raise ValueError
             with EXPORT:
                 if not (folder / "export").exists():
-                    media.export(folder, load(folder)["marks"])
+                    media.export(folder, load(folder)["marks"], requested)
         elif action == "open":
             dest = folder / "export" if (folder / "export").exists() else folder
             subprocess.Popen(["open" if sys.platform == "darwin" else "xdg-open", dest])
@@ -155,6 +159,10 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply({}, 403)
         path = self.path[len(self.server.prefix):]
         if not post:
+            if path == "engines":
+                return self.reply(media.engines())
+            if path == "shortcut":
+                return self.reply(pointer.available())
             if path == "takes":
                 listing = [describe(p) for p in ROOT.iterdir()
                            if re.fullmatch(ID, p.name) and (p / "info.json").is_file()]
@@ -174,6 +182,11 @@ class Handler(BaseHTTPRequestHandler):
                 folder.mkdir(mode=0o700)
                 save(folder, {"created": int(time.time() * 1000), "marks": []})
                 return self.reply(describe(folder))
+            match = re.fullmatch(f"({ID})/points", path)
+            if match:
+                folder = ROOT / match[1]
+                if (folder / "info.json").is_file() and not (folder / "take.webm").exists():
+                    return pointer.serve(self, ROOT / "pointer.sock", json.loads(body))
             match = re.fullmatch(f"({ID})/(chunk|mark|finish|export|open)", path)
             if match and (ROOT / match[1] / "info.json").exists():
                 folder = ROOT / match[1]
@@ -219,6 +232,9 @@ def main():
             lock.seek(0)
             launch(lock.read().strip())
             return
+        # Only the lock owner may clear a stale shortcut socket after a crash.
+        if (ROOT / "pointer.sock").is_socket():
+            (ROOT / "pointer.sock").unlink()
         with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
             server.host = "127.0.0.1:" + str(server.server_port)
             token = secrets.token_urlsafe(32)

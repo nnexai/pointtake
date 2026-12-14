@@ -5,31 +5,14 @@ import os
 import subprocess as sp
 import sys
 import tempfile
-import time
 import wave
-from contextlib import contextmanager
 from pathlib import Path
 
 import numpy as np
 from PIL import Image
 from playwright.sync_api import sync_playwright
 
-from library import open_latest
-
-
-@contextmanager
-def server(home):
-    p = sp.Popen(
-        [str(Path.home() / ".local/bin/pointtake"), "--no-browser"],
-        stdout=sp.PIPE,
-        env={**os.environ, "POINTTAKE_HOME": str(home)},
-        text=True,
-    )
-    try:
-        yield p.stdout.readline().strip()
-    finally:
-        p.terminate()
-        p.wait()
+from browser_checks import open_latest, server, wait_for
 
 
 sample = """<!doctype html><title>Walkthrough-Test-4384</title>
@@ -239,13 +222,6 @@ def analyse(take, cues, clicks, replay, shown):
     assert sum(asr) >= 0.8 * len(cues)
 
 
-def wait_for(ui, condition):
-    limit = time.monotonic() + 10
-    while not ui.evaluate(condition):
-        assert time.monotonic() < limit
-        ui.wait_for_timeout(20)
-
-
 def run(root, count):
     (root / "sample.html").write_text(sample)
     cues = speech(root, count)
@@ -278,7 +254,7 @@ def run(root, count):
         page.goto((root / "sample.html").as_uri())
         ui = context.new_page()
         ui.set_default_timeout(12000)
-        with server(home) as url:
+        with server(root, installed=True) as url:
             ui.goto(url)
             ui.evaluate("""() => {
               window.streams=[]; window.clicks=[];
@@ -342,7 +318,7 @@ def run(root, count):
             clicks = ui.evaluate("clicks")
             assert ui.evaluate("streams.every(s=>!s.active)")
             print("record and stop passed", flush=True)
-        with server(home) as url:
+        with server(root, installed=True) as url:
             ui.goto(url)
             open_latest(ui)
             wait_for(ui, 'document.querySelector("video").readyState>=2')

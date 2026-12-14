@@ -5,7 +5,8 @@ const video = $('video');
 const library = $('library');
 const sourceButtons = document.querySelectorAll('#sources button');
 const surfaceNames = {browser: 'Web page', window: 'App window', monitor: 'Entire screen'};
-const appLaunch = Boolean(location.hash) && matchMedia('(display-mode: standalone)').matches;
+const standalone = matchMedia('(display-mode: standalone)').matches;
+const appLaunch = Boolean(location.hash) && standalone;
 if (location.hash) {
   sessionStorage.token = location.hash.slice(1);
   history.replaceState(null, '', '/');
@@ -179,11 +180,20 @@ const compact = {width: 600, height: Math.min(screen.availHeight, 535)};
 const expanded = {width: Math.min(screen.availWidth, 1140), height: Math.min(screen.availHeight, 820)};
 let autoExpanded = false;
 async function setupWindow() {
-  if (!matchMedia('(display-mode: standalone)').matches) return;
+  if (!standalone) return;
   if (await api('workspace')) {
     $('parkOption').hidden = false;
-  } else if (appLaunch && !capture && !current && outerWidth > compact.width) {
-    window.resizeTo(compact.width, compact.height);
+  } else if (appLaunch && outerWidth > compact.width) {
+    // Wayland can restore Chrome's initial bounds during startup. Retry only
+    // at those exact bounds, leaving manual resizes and open takes alone.
+    const width = outerWidth, height = outerHeight;
+    const shrink = () => {
+      if (!capture && !current && outerWidth === width && outerHeight === height) {
+        window.resizeTo(compact.width, compact.height);
+      }
+    };
+    shrink();
+    setTimeout(shrink, 250);
   }
 }
 

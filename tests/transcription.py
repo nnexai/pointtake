@@ -3,13 +3,12 @@ import json
 import os
 import shutil
 import subprocess
-import time
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from playwright.sync_api import expect, sync_playwright
 
-from library import copy_app, files, open_latest, server
+from browser_checks import copy_app, files, open_latest, server, wait_for
 
 
 def check(root, page):
@@ -32,12 +31,6 @@ def check(root, page):
                     "-i", wav, "-shortest", "-c:v", "libvpx", "-c:a", "libopus",
                     take / "take.webm"], check=True)
     page.set_default_timeout(120000)
-
-    def wait_for(condition):
-        deadline = time.monotonic() + 15
-        while not page.evaluate(condition):
-            assert time.monotonic() < deadline
-            page.wait_for_timeout(20)
 
     def perform(action, model):
         page.select_option("#engine", model)
@@ -95,14 +88,14 @@ def check(root, page):
         expect(page.locator("#hint")).to_contain_text("Retranscribe to use Whisper Turbo")
         page.click("#transcribe")
         page.wait_for_selector("#transcribe:disabled")
-        wait_for("document.querySelector('#status').textContent.includes('1 s')")
+        wait_for(page, "document.querySelector('#status').textContent.includes('1 s')")
         other.click("#export")
         expect(other.locator("#error")).to_contain_text("Another job is running")
         other.close()
         page.evaluate("video.muted = true; video.play()")
-        wait_for("video.currentTime > .1")
+        wait_for(page, "video.currentTime > .1")
         page.locator("#speech button").last.click()
-        wait_for("""video.paused && !video.seeking &&
+        wait_for(page, """video.paused && !video.seeking &&
           Math.abs(video.currentTime * 1000 - saved.speech.segments.at(-1).start_ms) < 50""")
         page.wait_for_selector("#transcribe:enabled")
         expect(page.locator("#saved")).to_have_text("Saved · Whisper Turbo")

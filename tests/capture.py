@@ -6,7 +6,7 @@ from tempfile import TemporaryDirectory
 
 from playwright.sync_api import expect, sync_playwright
 
-from library import copy_app, open_latest, server
+from browser_checks import copy_app, open_latest, server, wait_for
 
 # Returning a different surface from the requested preference models the user
 # switching categories inside Chrome's picker. Never prompt for real devices.
@@ -48,6 +48,29 @@ devices.getUserMedia = async () => {
 """
 
 
+def check_desktop_window(context, url):
+    # Model a compositor undoing Chrome's first resize during launch.
+    page = context.new_page()
+    page.add_init_script("""
+        const media = window.matchMedia.bind(window);
+        window.matchMedia = query => query === '(display-mode: standalone)' ? {matches: true} : media(query);
+        window.bounds = [1040, 670];
+        Object.defineProperties(window, {
+          outerWidth: {get: () => bounds[0]}, outerHeight: {get: () => bounds[1]}
+        });
+        window.requests = 0;
+        window.resizeTo = (w, h) => { if (++requests > 1) window.bounds = [w, h] };
+    """)
+    page.goto(url)
+    wait_for(page, "requests === 2")
+    assert page.evaluate("bounds[0] === compact.width && bounds[1] === compact.height")
+    page.evaluate("fitWindow(true)")
+    assert page.evaluate("bounds[0] === expanded.width && bounds[1] === expanded.height")
+    page.evaluate("window.bounds = [780, 660]; fitWindow(false)")
+    assert page.evaluate("bounds") == [780, 660]
+    page.close()
+
+
 def check(root, page):
     copy_app(root)
     for tool in ("ffmpeg", "ffprobe"):
@@ -57,6 +80,7 @@ def check(root, page):
     errors = []
     page.on("pageerror", lambda e: errors.append(str(e)))
     with server(root) as url:
+        check_desktop_window(page.context, url)
         page.goto(url)
         for width in (320, 600, 1280):
             page.set_viewport_size({"width": width, "height": 720})
@@ -95,10 +119,10 @@ def check(root, page):
                 if source == "monitor":
                     mini.click("#saveTime")
             else:
-                mini.wait_for_function("document.querySelector('video').readyState >= 2")
+                wait_for(mini, "document.querySelector('video').readyState >= 2")
                 mini.click("video")
             count = 2 if source == "monitor" else 1
-            page.wait_for_function(f"current.marks.length === {count}")
+            wait_for(page, f"current.marks.length === {count}")
             if source == "window" and not screen:
                 mini.close()
                 page.wait_for_selector("#float:enabled")
@@ -153,6 +177,6 @@ def check(root, page):
 if __name__ == "__main__":
     with TemporaryDirectory() as temp, sync_playwright() as pw:
         browser = pw.chromium.launch(channel="chrome", headless=True)
-        check(Path(temp), browser.new_page())
+        check(Path(temp).resolve(), browser.new_context().new_page())
         browser.close()
         print("Source picker, cancellation, floating preview, stop and replay passed")

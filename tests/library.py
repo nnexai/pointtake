@@ -1,48 +1,13 @@
 """Optional isolated Chrome smoke check. No real capture, viewer or transcription."""
 import json
-import os
-import shutil
 import subprocess
 import sys
-from contextlib import contextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from playwright.sync_api import expect, sync_playwright
 
-
-@contextmanager
-def server(root):
-    env = dict(os.environ, POINTTAKE_HOME=str(root / "library"),
-               PATH=str(root))
-    env.pop("WAYLAND_DISPLAY", None)
-    env.pop("NIRI_SOCKET", None)
-    with subprocess.Popen([sys.executable, root / "pointtake.py", "--no-browser"],
-                          env=env, stdout=subprocess.PIPE, text=True) as process:
-        try:
-            yield process.stdout.readline().strip()
-        finally:
-            process.terminate()
-
-
-def copy_app(root):
-    source = Path(__file__).resolve().parents[1]
-    for name in ("pointtake.py", "pointer.py", "media.py", "workspace.py", "controls.py"):
-        shutil.copy(source / name, root)
-    shutil.copytree(source / "web", root / "web")
-
-
-def open_latest(page):
-    # Opening Pointtake never exposes a recording until the user chooses one.
-    page.wait_for_selector("#library:enabled")
-    assert page.is_visible("#welcome") and page.is_hidden("#video")
-    page.select_option("#library", index=1)
-    page.wait_for_selector("#newTake:enabled")
-
-
-def files(page):
-    if not page.locator("#files").evaluate("el => el.open"):
-        page.click("#files summary")
+from browser_checks import copy_app, files, open_latest, server, wait_for
 
 
 def check(root, page):
@@ -75,12 +40,12 @@ def check(root, page):
         page.click("#move")
         page.click("#undo")
         expect(page.locator("#marks button").first).to_contain_text("Place")
-        page.wait_for_function("document.querySelector('video').readyState >= 2")
+        wait_for(page, "document.querySelector('video').readyState >= 2")
         page.locator("#marks button").last.click()
         page.get_by_text("Skip this time", exact=True).click()
         expect(page.locator("#library option:checked")).to_contain_text("1 mark ·")
         page.click("#export")
-        page.wait_for_function("""() => {
+        wait_for(page, """() => {
           const v = document.querySelector('video')
           return v.paused && !v.seeking && !v.controls && v.readyState >= 2
         }""")

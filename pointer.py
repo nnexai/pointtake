@@ -1,9 +1,16 @@
-"""Optional niri window marking. The shortcut runs only on explicit invocation."""
+"""Recording-scoped niri controls and one-shot shortcut helper."""
 import json
 import os
+import re
+import secrets
 import select
+import subprocess
+import shutil
 import socket
+import sys
 import time
+from pathlib import Path
+from queue import Empty, Queue
 
 # The shortcut process timestamps the gesture before loading GTK.
 PRESSED = time.time() * 1000
@@ -28,10 +35,56 @@ def available():
         return False
 
 
+def binding(config, layout):
+    # Recognize the documented single-line launcher only. Never return config text.
+    match = re.search(
+        r'(?mi)^\s*((?:(?:Mod|Super|Ctrl|Alt|Shift)\+)+[a-z0-9]+)\s+'
+        r'(?:repeat=false\s+)?\{\s*spawn "sh" "-c" "exec ~/\.local/bin/pointtake --mark";\s*\}', config)
+    if not match:
+        return 'Bind pointtake --mark in niri (see setup)'
+    keys = match[1]
+    if not re.search(r'(?m)^\s*mod-key\s', config):
+        keys = re.sub(r'(?i)^Mod\+', 'Super+', keys)
+    if keys.upper().endswith('+M'):
+        if layout in ('English (Colemak-DH ISO)', 'English (Colemak-DH)'):
+            keys += ' (physical H on Colemak-DH)'
+        elif layout == 'English (US)':
+            keys += ' (physical M on US)'
+    return keys
+
+
+def instructions():
+    if not os.environ.get('NIRI_SOCKET'):
+        return ''
+    config = Path(os.environ.get('XDG_CONFIG_HOME', Path.home() / '.config')) / 'niri/config.kdl'
+    try:
+        layouts, = niri('KeyboardLayouts')
+        hint = binding(config.read_text(), layouts['names'][layouts['current_idx']])
+        if not shutil.which("notify-send"):
+            hint += " · Install notify-send for feedback"
+        return hint
+    except (OSError, KeyError, ValueError, TypeError, IndexError):
+        return 'Check your niri binding for pointtake --mark'
+
+
+class UnknownBounds(ValueError):
+    """No trustworthy position. Keep the gesture time only."""
+
+
+class TimeSaved(Exception):
+    """The recorder saved a timestamp without a position."""
+
+
+class Refused(ValueError):
+    """The selected target is no longer safe to mark."""
+
+
 def target(casts):
     cast, = casts
     if cast["kind"] != "PipeWire" or cast["is_dynamic_target"] or not cast["is_active"]:
         raise ValueError
+    if "Output" in cast["target"]:
+        return [cast["stream_id"], cast["target"]["Output"]["name"]]
     return [cast["stream_id"], cast["target"]["Window"]["id"]]
 
 
@@ -41,7 +94,7 @@ def geometry(window, output, frame):
     logical = output["logical"]
     if w <= 0 or h <= 0 or not window["is_focused"]:
         raise ValueError
-    if window["is_floating"]:
+    if window["is_floating"] and layout.get("tile_pos_in_workspace_view") is not None:
         x, y = layout["tile_pos_in_workspace_view"]
         dx, dy = layout["window_offset_in_tile"]
         x, y = x + dx, y + dy
@@ -49,102 +102,231 @@ def geometry(window, output, frame):
         # niri has no viewport-relative position for scrolling tiles.
         x = y = 0
     else:
-        raise ValueError
+        raise UnknownBounds("Tile position unavailable.")
     # Allow encoder rounding, but reject different aspect ratios (popups,
     # client shadows, changed source). Both input and layout use logical px.
     fw, fh = frame
     if abs(fw * h - fh * w) > 2 * max(w, h):
-        raise ValueError
+        raise UnknownBounds("Picture bounds differ.")
     return output["name"], x, y, w, h
 
 
 def focused(source, frame):
     window, output, overview, casts = niri("FocusedWindow", "FocusedOutput", "OverviewState", "Casts")
-    if not window or window["id"] != source[1] or overview["is_open"] or target(casts) != source:
-        raise ValueError
+    if overview["is_open"] or target(casts) != source:
+        raise Refused("Close overview and check the shared source.")
+    if isinstance(source[1], str):
+        if not output or output["name"] != source[1]:
+            raise Refused("Focus the shared display.")
+        logical = output["logical"]
+        w, h = logical["width"], logical["height"]
+        if abs(frame[0] * h - frame[1] * w) > 2 * max(w, h):
+            raise UnknownBounds("Display bounds differ.")
+        return output["name"], 0, 0, w, h
+    if not window or window["id"] != source[1]:
+        raise Refused("Focus the window you shared and try again.")
     return geometry(window, output, frame)
 
 
-def serve(handler, path, frame):
-    """Relay one-shot gestures to this recording until its fetch disconnects."""
-    if (not isinstance(frame, list) or len(frame) != 2
-            or not all(type(v) is int and 0 < v <= 16384 for v in frame)):
+# Only acknowledge a shortcut after the recorder has validated and saved it.
+pending = {}
+panels = {}
+
+
+def valid_frame(frame):
+    return (isinstance(frame, list) and len(frame) == 2
+            and all(type(v) is int and 0 < v <= 16384 for v in frame))
+
+
+def set_theme(take, theme):
+    if theme not in ("light", "dark"):
         raise ValueError
+    panel = panels.get(take)
+    if panel:
+        panel.send(json.dumps({"theme": theme}).encode())
+
+
+def resize(take, frame):
+    if not valid_frame(frame):
+        raise ValueError
+    panel = panels.get(take)
+    if panel:
+        panel.send(json.dumps({"frame": frame}).encode())
+
+
+def launch_panel(source, frame, tab):
+    parent, child = socket.socketpair(type=socket.SOCK_SEQPACKET)
+    with child:
+        process = subprocess.Popen(
+            ["/usr/bin/python3", Path(__file__).with_name("controls.py")],
+            stdin=child, env=dict(os.environ, GDK_BACKEND="wayland", GSK_RENDERER="cairo"))
+    parent.send(json.dumps({"source": source, "frame": frame, "tab": tab}).encode())
+    return parent, process
+
+
+def relay(event, send, spatial):
+    if (not isinstance(event, dict) or set(event) not in ({"at"}, {"at", "x", "y"})
+            or not all(type(v) in (float, int) for v in event.values())
+            or ("x" in event and not (spatial and 0 <= event["x"] < 1 and 0 <= event["y"] < 1))
+            or not 0 <= time.time() * 1000 - event["at"] < 1200):
+        return b"?"
+    token = secrets.token_hex(16)
+    ack = pending[token] = Queue()
     try:
-        source = target(niri("Casts")[0])
-    except (KeyError, TypeError, OSError) as exc:
-        raise ValueError from exc
+        send(dict(event, token=token))
+        return ack.get(timeout=1.5)
+    except Empty:
+        return b"?"
+    finally:
+        pending.pop(token, None)
+
+
+def serve(handler, path, request, take=None):
+    if not isinstance(request, dict) or type(request.get("locate")) is not bool:
+        raise ValueError
+    frame = request.get("frame")
+    if not valid_frame(frame):
+        raise ValueError
+    source = None
+    if request["locate"]:
+        try:
+            source = target(niri("Casts")[0])
+        except (ValueError, KeyError, TypeError, OSError):
+            pass
 
     def send(data):
         handler.wfile.write(json.dumps(data).encode() + b"\n")
 
     with socket.socket(socket.AF_UNIX) as listener:
         listener.bind(str(path))
+        panel = process = None
         try:
             listener.listen(1)
             handler.send_response(200)
             handler.send_header("Content-Type", "application/x-ndjson")
             handler.end_headers()
-            send({"ready": True})
+            mode = "time" if not source else "display" if isinstance(source[1], str) else "window"
+            send({"ready": mode})
+            if take and os.environ.get("WAYLAND_DISPLAY") and os.environ.get("NIRI_SOCKET"):
+                try:
+                    panel, process = launch_panel(source, frame, request.get("tab") is True)
+                    panels[take] = panel
+                except OSError:
+                    send({"panel": False})
+            elif take:
+                send({"panel": False})
             while True:
-                ready, _, _ = select.select([listener, handler.connection], [], [])
+                watch = [listener, handler.connection]
+                if panel:
+                    watch.append(panel)
+                ready, _, _ = select.select(watch, [], [])
                 if handler.connection in ready:
                     return
-                with listener.accept()[0] as client:
-                    client.settimeout(1)
+                if panel in ready:
                     try:
-                        client.sendall(json.dumps([source, frame]).encode() + b"\n")
-                        event = json.loads(client.makefile("rb").readline(512))
-                        if (not isinstance(event, dict) or set(event) != {"at", "x", "y"}
-                                or not all(type(v) in (float, int) for v in event.values())
-                                or not 0 <= event["x"] < 1 or not 0 <= event["y"] < 1
-                                or not 0 <= time.time() * 1000 - event["at"] < 1000):
+                        packet = panel.recv(512)
+                        if not packet:
+                            raise ConnectionError
+                        if packet == b"ready":
+                            send({"panel": True})
                             continue
+                        event = json.loads(packet)
+                        output = event.pop("output")
+                        size = event.pop("frame")
+                        if not valid_frame(size):
+                            raise ValueError
+                        reply = relay(event, lambda data: send(dict(data, aligned=size)), True)
+                        panel.send(json.dumps({"output": output, "reply": reply.decode()}).encode())
+                    except (OSError, ValueError, KeyError):
+                        panels.pop(take, None)
+                        panel.close()
+                        panel = None
+                        send({"panel": False})
+                    continue
+                with listener.accept()[0] as client:
+                    client.settimeout(1.5)
+                    try:
+                        client.sendall(json.dumps({"source": source, "frame": frame}).encode() + b"\n")
+                        event = json.loads(client.makefile("rb").readline(512))
                         if select.select([handler.connection], [], [], 0)[0]:
                             return
-                        send(event)
-                        client.sendall(b"ok")
+                        client.sendall(relay(event, send, source))
                     except (OSError, ValueError):
                         continue
         finally:
             path.unlink(missing_ok=True)
+            panels.pop(take, None)
+            if panel:
+                panel.close()
+            if process:
+                try:
+                    process.wait(timeout=.5)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait()
 
 
-def mark(path):
+def mark(path, time_only=False):
     with socket.socket(socket.AF_UNIX) as client:
-        client.settimeout(1)
+        client.settimeout(2)
         client.connect(str(path))
-        source, frame = json.loads(client.makefile("rb").readline(512))
-        bounds = focused(source, frame)
+        hello = json.loads(client.makefile("rb").readline(512))
+        if not isinstance(hello, dict):
+            raise Refused("Old server. Finish recording, restart the server and reload Pointtake.")
+        source, frame = hello["source"], hello["frame"]
 
-        def submit(x, y):
-            if focused(source, frame) != bounds or time.time() * 1000 - PRESSED > 850:
+        def submit(x=None, y=None, reason=""):
+            event = {"at": PRESSED}
+            if x is not None:
+                if focused(source, frame) != bounds:
+                    return False
+                event.update(x=x, y=y)
+            if time.time() * 1000 - PRESSED > 1100:
                 return False
-            event = {"at": PRESSED, "x": x, "y": y}
             client.sendall(json.dumps(event).encode() + b"\n")
-            return client.recv(2) == b"ok"
+            reply = client.recv(1)
+            if reply == b"t":
+                raise TimeSaved("Time saved. " + reason + "Choose Place in replay to add the position.")
+            return reply == b"p"
 
-        return overlay(bounds, submit)
+        if time_only or not source:
+            return submit()
+        try:
+            bounds = focused(source, frame)
+        except UnknownBounds as exc:
+            return submit(reason=str(exc) + " ")
+        try:
+            return overlay(bounds, submit)
+        except ImportError:
+            return submit(reason="Install GTK4 Layer Shell, PyGObject and Cairo for pointing. ")
 
 
 def overlay(bounds, submit):
     # Load layer-shell before GTK. Never map a regular (focusable) window.
     import ctypes
-    ctypes.CDLL("libgtk4-layer-shell.so.0", ctypes.RTLD_GLOBAL)
+    try:
+        ctypes.CDLL("libgtk4-layer-shell.so.0", ctypes.RTLD_GLOBAL)
+    except OSError as exc:
+        raise ImportError from exc
     import cairo
     import gi
-    gi.require_version("Gtk4LayerShell", "1.0")
-    gi.require_version("Gtk", "4.0")
-    gi.require_version("Gdk", "4.0")
+    try:
+        gi.require_version("Gtk4LayerShell", "1.0")
+        gi.require_version("Gtk", "4.0")
+        gi.require_version("Gdk", "4.0")
+    except ValueError as exc:
+        raise ImportError from exc
     from gi.repository import Gdk, GLib, Gtk, Gtk4LayerShell as Layer
 
     name, left, top, w, h = bounds
     display = Gdk.Display.get_default()
+    if not display:
+        raise Refused("Wayland unavailable. Use the preview or bind --mark-time.")
     monitor, = [m for m in display.get_monitors() if m.get_connector() == name]
     win = Gtk.Window()
     Layer.init_for_window(win)
     if not Layer.is_layer_window(win):
-        return False
+        raise ImportError
     Layer.set_namespace(win, "pointtake")
     Layer.set_layer(win, Layer.Layer.OVERLAY)
     Layer.set_keyboard_mode(win, Layer.KeyboardMode.NONE)
@@ -162,9 +344,10 @@ def overlay(bounds, submit):
     ring = Gtk.DrawingArea()
     win.set_child(ring)
     accepted = False
+    feedback = None
 
     def enter(controller, x, y):
-        nonlocal accepted
+        nonlocal accepted, feedback
         controller.disconnect(on_enter)
         win.get_surface().set_input_region(cairo.Region())
         display.flush()
@@ -173,6 +356,8 @@ def overlay(bounds, submit):
             return
         try:
             accepted = submit(x / w, y / h)
+        except (TimeSaved, Refused) as exc:
+            feedback = exc
         except (OSError, ValueError, KeyError, TypeError):
             pass
         if not accepted:
@@ -196,17 +381,39 @@ def overlay(bounds, submit):
     win.present()
     loop.run()
     win.destroy()
+    if feedback:
+        raise feedback
     return accepted
 
 
-if __name__ == "__main__":
-    from pathlib import Path
+def notify(message):
+    try:
+        subprocess.run(["notify-send", "-a", "Pointtake", "-t", "3200", "Pointtake", message],
+                       timeout=2, check=True)
+    except (OSError, subprocess.SubprocessError):
+        print(message, file=sys.stderr)
+
+
+def main():
     os.environ["GDK_BACKEND"] = "wayland"
     os.environ["GSK_RENDERER"] = "cairo"
     root = Path(os.environ.get("POINTTAKE_HOME", Path.home() / ".local/share/pointtake"))
     try:
-        if mark(root / "pointer.sock"):
-            raise SystemExit(0)
-    except (OSError, ValueError, KeyError, TypeError, ImportError):
-        pass
-    raise SystemExit("Cannot mark here. Focus the shared full-screen window or click the preview.")
+        if mark(root / "pointer.sock", "--mark-time" in sys.argv):
+            return 0
+        message = "No confirmation. Check Marks, focus the source and hold still or click the preview."
+    except TimeSaved as exc:
+        notify(str(exc))
+        return 0
+    except Refused as exc:
+        message = str(exc)
+    except (FileNotFoundError, ConnectionRefusedError):
+        message = "No shortcut session. Start recording or check Pointtake’s hint and restart after updates."
+    except (OSError, ValueError, KeyError, TypeError):
+        message = "Check niri, sharing and focus. Use the preview if the source changed."
+    notify(message)
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

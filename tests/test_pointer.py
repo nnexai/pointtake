@@ -21,6 +21,32 @@ WINDOW = {"id": 2, "is_focused": True, "is_floating": False,
 
 
 class PointerTests(unittest.TestCase):
+    def test_layout_hint_exposes_only_binding(self):
+        config = 'private\nMod+Shift+M repeat=false { spawn "sh" "-c" "exec ~/.local/bin/pointtake --mark"; }'
+        self.assertEqual(pointer.binding(config, "English (Colemak-DH ISO)"),
+                         "Super+Shift+M (physical H on Colemak-DH)")
+        self.assertEqual(pointer.binding(config, "English (US)"), "Super+Shift+M (physical M on US)")
+        self.assertNotIn("Super", pointer.binding("// " + config.splitlines()[1], "English (US)"))
+
+    def test_display_coordinates_and_wrong_output(self):
+        cast = dict(CAST, target={"Output": {"name": "sample"}})
+        replies = [None, OUTPUT, {"is_open": False}, [cast]]
+        with patch.object(pointer, "niri", return_value=replies):
+            self.assertEqual(pointer.focused([1, "sample"], [1440, 900]), ("sample", 0, 0, 1440, 900))
+            with self.assertRaises(pointer.UnknownBounds):
+                pointer.focused([1, "sample"], [1440, 720])
+            replies[1] = dict(OUTPUT, name="different")
+            with self.assertRaises(pointer.Refused):
+                pointer.focused([1, "sample"], [1440, 900])
+
+    def test_no_session_and_wrong_focus_notify(self):
+        with patch.dict(os.environ), patch.object(pointer, "notify") as feedback:
+            for exc, message in [(FileNotFoundError(), "Start recording"),
+                                 (pointer.Refused("Focus the window"), "Focus the window")]:
+                with patch.object(pointer, "mark", side_effect=exc):
+                    self.assertEqual(pointer.main(), 1)
+                    self.assertIn(message, feedback.call_args.args[0])
+
     def test_preexisting_cast_or_missing_ipc_disables_shortcut(self):
         with patch.dict(os.environ, NIRI_SOCKET="sample"):
             for reply, expected in [([[]], True), ([[CAST]], False)]:
@@ -60,9 +86,40 @@ class PointerTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     pointer.focused([1, 2], [1440, 900])
 
+    def test_time_only_never_samples_and_waits_for_confirmation(self):
+        for source, force, confirmed in [(None, False, True), ([1, 2], True, True), (None, False, False)]:
+            with patch.object(pointer.socket, "socket") as connect, patch.object(pointer, "focused") as focus, \
+                    patch.object(pointer, "PRESSED", time.time() * 1000):
+                client = connect.return_value.__enter__.return_value
+                client.makefile.return_value.readline.return_value = json.dumps(
+                    {"source": source, "frame": [640, 480]})
+                client.recv.return_value = b"t" if confirmed else b""
+                if confirmed:
+                    with self.assertRaisesRegex(pointer.TimeSaved, "Place"):
+                        pointer.mark("sample", force)
+                else:
+                    self.assertFalse(pointer.mark("sample", force))
+                focus.assert_not_called()
+                self.assertEqual(json.loads(client.sendall.call_args.args[0]), {"at": pointer.PRESSED})
+
+    def test_old_server_cannot_claim_success(self):
+        with patch.object(pointer.socket, "socket") as connect:
+            client = connect.return_value.__enter__.return_value
+            client.makefile.return_value.readline.return_value = "[[1,2],[640,480]]"
+            with self.assertRaisesRegex(pointer.Refused, "restart"):
+                pointer.mark("sample")
+            client.sendall.assert_not_called()
+
     def test_shortcut_relay_and_lifetime(self):
         ready = threading.Event()
-        handler = Mock(wfile=BytesIO())
+        class Recorder(BytesIO):
+            def write(self, data):
+                event = json.loads(data)
+                if "token" in event:
+                    pointer.pending[event.pop("token")].put(b"p")
+                return super().write(json.dumps(event).encode() + b"\n")
+
+        handler = Mock(wfile=Recorder())
         handler.end_headers.side_effect = ready.set
         left, right = socket.socketpair()
         handler.connection = left
@@ -72,7 +129,7 @@ class PointerTests(unittest.TestCase):
                 patch.object(pointer, "overlay", side_effect=lambda _, send: send(.25, .75)), \
                 patch.object(pointer, "PRESSED", time.time() * 1000):
             path = Path(tmp) / "pointer.sock"
-            thread = threading.Thread(target=pointer.serve, args=(handler, path, [1440, 900]))
+            thread = threading.Thread(target=pointer.serve, args=(handler, path, {"frame": [1440, 900], "locate": True}))
             thread.start()
             try:
                 self.assertTrue(ready.wait(2))
@@ -91,4 +148,4 @@ class PointerTests(unittest.TestCase):
             with self.assertRaises(OSError):
                 pointer.mark(path)
             self.assertEqual(list(map(json.loads, handler.wfile.getvalue().splitlines())),
-                             [{"ready": True}, {"at": pointer.PRESSED, "x": .25, "y": .75}])
+                             [{"ready": "window"}, {"at": pointer.PRESSED, "x": .25, "y": .75}])

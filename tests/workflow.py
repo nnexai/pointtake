@@ -257,6 +257,15 @@ def run(root, count):
         "--disable-background-networking",
     ]
     home = root / "library"
+    os.environ.pop("WAYLAND_DISPLAY", None)
+    shortcut = os.environ.get("POINTTAKE_TEST_MARK") == "1"
+    if shortcut:
+        # Never reach the desktop notification service or a live compositor.
+        stub = root / "notify-send"
+        stub.write_text('#!/bin/sh\necho "$@" >> "$POINTTAKE_HOME/feedback"\n')
+        stub.chmod(0o700)
+        os.environ["NIRI_SOCKET"] = str(root / "absent.sock")
+        os.environ["PATH"] = str(root) + os.pathsep + os.environ["PATH"]
     with sync_playwright() as pw:
         browser = pw.chromium.launch(channel="chrome", headless=True, args=args)
         context = browser.new_context(
@@ -291,11 +300,23 @@ def run(root, count):
               const w=Math.min(b.width,b.height*v.videoWidth/v.videoHeight)
               return [b.x+(b.width-w)/2,b.y+b.height/2,w]
             }""")
+            if shortcut:
+                page.evaluate("() => { window.hits=0; document.onclick=()=>hits++; }")
+                page.bring_to_front()
             for i, (start, *_) in enumerate(cues):
                 ui.evaluate(
                     "t=>new Promise(r=>setTimeout(r,t-performance.now()+originMic))",
                     start * 1000,
                 )
+                if shortcut and i % 2 == 0:
+                    page.bring_to_front()
+                    ui.evaluate("clicks.push(Date.now())")
+                    sp.run([str(Path.home() / ".local/bin/pointtake"), "--mark"],
+                           env={**os.environ, "POINTTAKE_HOME": str(home)}, check=True)
+                    assert "Time saved" in (home / "feedback").read_text()
+                    continue
+                if shortcut:
+                    ui.bring_to_front()
                 ui.mouse.click(
                     bounds[0] + bounds[2] * (240 + 400 * (i % 3)) / 1280, bounds[1]
                 )
@@ -303,15 +324,37 @@ def run(root, count):
                 "t=>new Promise(r=>setTimeout(r,t-performance.now()+originMic))",
                 count * 5000,
             )
+            if shortcut:
+                assert page.evaluate("hits") == 0
+                ui.bring_to_front()
+                # Model a recovered stream that ends before its last shortcut.
+                ui.evaluate("ms => api(current.id + '/mark', JSON.stringify({ms}))",
+                            count * 5000 + 3000)
             ui.click("#stop")
-            ui.wait_for_selector("#export:visible")
+            ui.wait_for_selector("#folder:visible")
+            if shortcut:
+                assert ui.inner_text("#export") == "Resolve saved times"
             clicks = ui.evaluate("clicks")
             assert ui.evaluate("streams.every(s=>!s.active)")
             print("record and stop passed", flush=True)
         with server(home) as url:
             ui.goto(url)
-            ui.wait_for_selector("#export:visible")
+            ui.wait_for_selector("#folder:visible")
             wait_for(ui, 'document.querySelector("video").readyState>=2')
+            if shortcut:
+                ui.click("#export")
+                ui.get_by_text("Skip this time", exact=True).wait_for()
+                ui.keyboard.press("Escape")
+                ui.locator("#marks button").last.click()
+                ui.get_by_text("Skip this time", exact=True).click()
+                wait_for(ui, f"video.controls && current.marks.length === {count}")
+                for i in range(0, count, 2):
+                    ui.locator("#marks button").nth(i).click()
+                    wait_for(ui, 'video.paused && !video.seeking && video.readyState>=2 && !video.controls')
+                    assert not ui.locator(".pin").count()
+                    ui.mouse.click(bounds[0] + bounds[2] * (240 + 400 * (i % 3)) / 1280, bounds[1])
+                    wait_for(ui, 'video.controls && document.querySelector(".pin")')
+            ui.wait_for_selector("#export:visible")
             replay = []
             shown = []
             for mark in ui.locator("#marks button").all():

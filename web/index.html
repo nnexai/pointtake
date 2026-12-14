@@ -12,6 +12,9 @@
   <header>
     <h1><img src="/icon.svg" width="32" height="32" alt="">Pointtake</h1>
     <select id="library" aria-label="Saved recordings"><option>Saved recordings</option></select>
+    <button id="trash">
+      <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 6h18M9 6V3h6v3m-9 0 1 15h10l1-15M10 10v7m4-7v7"/></svg>Trash
+    </button>
     <button id="record" class="primary" disabled>Record</button>
     <button id="stop" hidden>Stop &amp; save</button>
   </header>
@@ -21,26 +24,53 @@
       <meter id="meter" aria-label="Microphone level" min="0" max="1" hidden></meter>
       <span id="clock"></span>
       <span id="size"></span>
+      <button id="aside" hidden>Move recorder aside</button>
+      <span id="asideHelp" role="status" hidden></span>
     </div>
     <p id="error" role="alert" hidden></p>
+    <div id="notice" hidden>
+      <span role="status" id="message"></span>
+      <button id="undo">Undo</button>
+    </div>
     <div class="layout">
       <section>
         <div id="stage">
           <div id="welcome">
             <img src="/icon.svg" width="66" height="66" alt="">
             <h2>Show what you mean</h2>
-            <p>Choose <b>Record</b>, share a window or tab and allow your microphone. Click the preview as you speak to place a mark.</p>
+            <p>Choose <b>Record</b>, share a window or tab and allow your microphone. Use floating <b>Mark</b> on niri or click the preview as you speak.</p>
             <small>Saved on this device · Capture is off</small>
+          </div>
+          <div id="unfinished" hidden>
+            <h2 id="unfinishedTitle"></h2>
+            <p id="unfinishedHelp"></p>
           </div>
           <video id="video" playsinline controlslist="nofullscreen" disablepictureinpicture hidden></video>
           <div id="overlay"></div>
         </div>
         <div class="bar">
-          <span id="hint">Keep this window beside the app you want to show.</span>
+          <span id="hint">On niri, choose Move recorder aside after recording starts.</span>
           <button id="recover" hidden>Recover recording</button>
-          <button id="folder" hidden>Open folder</button>
+          <button id="openExport" hidden>
+            <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M20 13v5a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h5m3 0h6v6m0-6-10 10"/></svg>Open export folder
+          </button>
           <label id="model" hidden>Speech <select id="engine"></select></label>
           <button id="export" class="primary" hidden>Export locally</button>
+        </div>
+        <div id="files" hidden>
+          <div class="bar">
+            <button id="original">
+              <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M4 3h16v18H4zM10 8v8l6-4z"/></svg>Open take.webm
+            </button>
+            <button id="folder">
+              <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M2 6a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2ZM2 10h20"/></svg>Show recording folder
+            </button>
+            <button class="danger" id="remove">Move to Trash…</button>
+          </div>
+          <div class="path">
+            <code id="location"></code>
+            <button id="copyPath" aria-live="polite">Copy path</button>
+          </div>
         </div>
       </section>
       <aside>
@@ -53,5 +83,26 @@
       </aside>
     </div>
   </main>
+  <dialog id="confirm" aria-labelledby="confirmTitle">
+    <h2 id="confirmTitle">Move recording to Trash?</h2>
+    <strong id="selection"></strong>
+    <p>The entire folder moves to Pointtake Trash, including marks and any exports. You can restore it later. This won’t free disk space.</p>
+    <div class="bar">
+      <button autofocus id="cancel">Cancel</button>
+      <button class="danger" id="move">Move to Trash</button>
+    </div>
+  </dialog>
+  <dialog id="bin" aria-labelledby="binTitle">
+    <h2 id="binTitle">Pointtake Trash</h2>
+    <p>Recordings, marks and exports stay on this device and still use disk space. Nothing is automatically deleted.</p>
+    <label id="binLabel">Restore a recording
+      <select id="removed" aria-label="Trashed recordings"></select>
+    </label>
+    <p id="binStatus" role="status"></p>
+    <div class="bar">
+      <button id="closeBin">Close</button>
+      <button class="primary" id="restore">Restore recording</button>
+    </div>
+  </dialog>
 </body>
 </html>

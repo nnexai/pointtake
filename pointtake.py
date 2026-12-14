@@ -1,4 +1,5 @@
 """Loopback recorder and library. Only the launcher has the URL capability."""
+import ctypes
 import fcntl
 import json
 import mimetypes
@@ -18,11 +19,14 @@ from pathlib import Path
 
 import media
 import pointer
+import workspace
 
 ROOT = Path(os.environ.get("POINTTAKE_HOME", Path.home() / ".local/share/pointtake")).resolve()
 WEB = Path(__file__).resolve().parent / "web"
 LOCKS = defaultdict(threading.Lock)
 EXPORT = threading.Lock()
+# The process owns server.lock for its lifetime. A restart releases orphaned takes.
+ACTIVE = {}
 ID = r"[a-f0-9]{32}"
 
 
@@ -36,18 +40,94 @@ def load(folder):
     return json.loads((folder / "info.json").read_text())
 
 
+def is_take(folder):
+    info = folder / "info.json"
+    return not folder.is_symlink() and not info.is_symlink() and info.is_file()
+
+
 def describe(folder):
     info = load(folder)
     video = folder / "take.webm"
-    return dict(info, id=folder.name, ready=video.exists(),
-                size=video.stat().st_size if video.exists() else 0,
+    ready = video.is_file()
+    media_file = video if ready else folder / "stream.part"
+    return dict(info, id=folder.name, ready=ready, active=folder in ACTIVE,
+                location=str(folder),
+                size=media_file.stat().st_size if media_file.is_file() else 0,
                 exported=(folder / "export").is_dir())
 
 
+def trash_dir():
+    trash = ROOT / "Trash"
+    if trash.is_symlink() or (trash.exists() and
+                              (not trash.is_dir() or trash.stat().st_mode & 0o077)):
+        raise PermissionError
+    return trash
+
+
+def listing(parent):
+    rows = []
+    for folder in parent.iterdir():
+        if re.fullmatch(ID, folder.name) and is_take(folder):
+            try:
+                rows.append(describe(folder))
+            except FileNotFoundError:
+                continue  # Concurrent move or finalization.
+    return sorted(rows, key=lambda x: -x["created"])
+
+
+def move_take(folder, restore):
+    trash = trash_dir()
+    trash.mkdir(mode=0o700, exist_ok=True)
+    source, target = folder, trash / folder.name
+    if restore:
+        source, target = target, source
+    if not is_take(source):
+        raise FileNotFoundError
+    # Path.rename can silently replace an empty directory. Require an exclusive
+    # rename even if another program creates the destination during the move.
+    libc = ctypes.CDLL(None, use_errno=True)
+    src, dst = os.fsencode(source), os.fsencode(target)
+    if sys.platform == "darwin" and hasattr(libc, "renamex_np"):
+        result = libc.renamex_np(src, dst, 4)  # RENAME_EXCL
+    elif sys.platform.startswith("linux") and hasattr(libc, "renameat2"):
+        result = libc.renameat2(-100, src, -100, dst, 1)  # AT_FDCWD, RENAME_NOREPLACE
+    else:
+        raise OSError
+    if result:
+        raise OSError(ctypes.get_errno(), "Cannot move recording")
+
+
+def desktop_theme():
+    if sys.platform.startswith("linux"):
+        try:
+            value = subprocess.check_output([
+                "gdbus", "call", "--session", "--dest", "org.freedesktop.portal.Desktop",
+                "--object-path", "/org/freedesktop/portal/desktop", "--method",
+                "org.freedesktop.portal.Settings.ReadOne", "org.freedesktop.appearance",
+                "color-scheme"], timeout=2, stderr=subprocess.DEVNULL, text=True)
+            return {"(<uint32 1>,)": "dark", "(<uint32 2>,)": "light"}.get(value.strip())
+        except (OSError, subprocess.SubprocessError):
+            pass
+    return None
+
+
+def open_local(path):
+    if path.is_symlink() or not path.exists():
+        raise FileNotFoundError
+    process = subprocess.Popen(["open" if sys.platform == "darwin" else "xdg-open", path],
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        if process.wait(timeout=1):
+            raise OSError
+    except subprocess.TimeoutExpired:
+        # Some xdg-open implementations wait for the viewer to close.
+        threading.Thread(target=process.wait, daemon=True).start()
+
+
 def valid_mark(m):
-    return (isinstance(m, dict) and set(m) == {"ms", "x", "y"}
+    return (isinstance(m, dict) and set(m) in ({"ms"}, {"ms", "x", "y"})
             and type(m["ms"]) is int and 0 <= m["ms"] < 2**53
-            and all(type(m[k]) in (int, float) and 0 <= m[k] <= 1 for k in ("x", "y")))
+            and all(type(m[k]) in (int, float) and 0 <= m[k] <= 1 for k in m.keys() - {"ms"}))
 
 
 def byte_range(header, size):
@@ -66,8 +146,28 @@ def byte_range(header, size):
 
 
 def change(folder, action, body):
-    if (folder / "take.webm").exists():
-        if action == "export":
+    if action == "folder":
+        open_local(folder)
+    elif (folder / "take.webm").exists():
+        if action in ("place", "skip") and not (folder / "export").exists():
+            placement = json.loads(body)
+            if not isinstance(placement, dict):
+                raise ValueError
+            index = placement.pop("index", None)
+            data = load(folder)
+            marks = data["marks"]
+            if (type(index) is not int or not 0 <= index < len(marks)
+                    or not valid_mark(placement) or ("x" in placement) != (action == "place")
+                    or marks[index] != {"ms": placement["ms"]}):
+                raise ValueError
+            if action == "skip":
+                marks.pop(index)
+            else:
+                marks[index] = placement
+            save(folder, data)
+        elif action == "export":
+            if any("x" not in m for m in load(folder)["marks"]):
+                raise ValueError
             requested = body.decode() if body else media.engines()["default"]
             if requested not in ("small", "turbo", "parakeet"):
                 raise ValueError
@@ -76,7 +176,11 @@ def change(folder, action, body):
                     media.export(folder, load(folder)["marks"], requested)
         elif action == "open":
             dest = folder / "export" if (folder / "export").exists() else folder
-            subprocess.Popen(["open" if sys.platform == "darwin" else "xdg-open", dest])
+            open_local(dest)
+        elif action == "original":
+            open_local(folder / "take.webm")
+        elif action == "open-export":
+            open_local(folder / "export")
         else:
             raise ValueError
     elif action == "chunk" and body:
@@ -85,11 +189,15 @@ def change(folder, action, body):
         return {}
     elif action == "mark":
         mark = json.loads(body)
-        if not valid_mark(mark):
+        token = mark.pop("token", None) if isinstance(mark, dict) else None
+        if not valid_mark(mark) or (token is not None and not isinstance(token, str)):
             raise ValueError
         data = load(folder)
         data["marks"].append(mark)
         save(folder, data)
+        ack = pointer.pending.get(token)
+        if ack:
+            ack.put(b"p" if "x" in mark else b"t")
         return {}
     elif action == "finish":
         media.finalize(folder)
@@ -161,14 +269,21 @@ class Handler(BaseHTTPRequestHandler):
         if not post:
             if path == "engines":
                 return self.reply(media.engines())
+            if path == "binding":
+                return self.reply(pointer.instructions())
             if path == "shortcut":
                 return self.reply(pointer.available())
+            if path == "workspace":
+                return self.reply(workspace.supported())
+            if path == "theme":
+                return self.reply(desktop_theme())
             if path == "takes":
-                listing = [describe(p) for p in ROOT.iterdir()
-                           if re.fullmatch(ID, p.name) and (p / "info.json").is_file()]
-                return self.reply(sorted(listing, key=lambda x: -x["created"]))
+                return self.reply(listing(ROOT))
+            if path == "trash":
+                trash = trash_dir()
+                return self.reply(listing(trash) if trash.exists() else [])
             match = re.fullmatch(f"({ID})/(take[.]webm|export/timeline[.]json)", path)
-            if match:
+            if match and is_take(ROOT / match[1]):
                 return self.serve_file(ROOT / match[1] / match[2])
         else:
             size = int(self.headers.get("Content-Length", 0))
@@ -180,18 +295,60 @@ class Handler(BaseHTTPRequestHandler):
             if path == "new":
                 folder = ROOT / uuid.uuid4().hex
                 folder.mkdir(mode=0o700)
+                # Older clients finish with an empty body.
+                owner = secrets.token_urlsafe(24) if body == b"record" else ""
+                ACTIVE[folder] = owner
                 save(folder, {"created": int(time.time() * 1000), "marks": []})
-                return self.reply(describe(folder))
+                return self.reply(dict(describe(folder), owner=owner))
+            match = re.fullmatch(f"({ID})/aside", path)
+            if match:
+                owner, _, marker = body.decode().partition("/")
+                if not owner or ACTIVE.get(ROOT / match[1]) != owner:
+                    return self.reply({}, 409)
+                return self.reply(workspace.move_aside(marker))
             match = re.fullmatch(f"({ID})/points", path)
             if match:
                 folder = ROOT / match[1]
-                if (folder / "info.json").is_file() and not (folder / "take.webm").exists():
-                    return pointer.serve(self, ROOT / "pointer.sock", json.loads(body))
-            match = re.fullmatch(f"({ID})/(chunk|mark|finish|export|open)", path)
-            if match and (ROOT / match[1] / "info.json").exists():
+                if folder in ACTIVE and is_take(folder) and not (folder / "take.webm").exists():
+                    return pointer.serve(self, ROOT / "pointer.sock", json.loads(body), folder.name)
+            match = re.fullmatch(f"({ID})/panel-theme", path)
+            if match:
+                pointer.set_theme(match[1], body.decode())
+                return self.reply({})
+            match = re.fullmatch(f"({ID})/bounds", path)
+            if match:
+                pointer.resize(match[1], json.loads(body))
+                return self.reply({})
+            match = re.fullmatch(
+                f"({ID})/(chunk|mark|place|skip|finish|release|export|open|folder|original|open-export|trash|restore)", path)
+            if match:
                 folder = ROOT / match[1]
-                with LOCKS[folder]:
-                    result = change(folder, match[2], body)
+                action = match[2]
+                lock = LOCKS[folder]
+                if action in ("trash", "restore"):
+                    if not lock.acquire(blocking=False):
+                        return self.reply({}, 409)
+                    try:
+                        if folder in ACTIVE:
+                            return self.reply({}, 409)
+                        move_take(folder, action == "restore")
+                    except FileExistsError:
+                        return self.reply({}, 409)
+                    except FileNotFoundError:
+                        return self.reply({}, 404)
+                    finally:
+                        lock.release()
+                    return self.reply({})
+                with lock:
+                    if not is_take(folder):
+                        return self.reply({}, 404)
+                    if action in ("finish", "release"):
+                        if folder in ACTIVE and body != ACTIVE[folder].encode():
+                            return self.reply({}, 409)
+                        ACTIVE.pop(folder, None)
+                        if action == "release":
+                            return self.reply({})
+                    result = change(folder, action, body)
                 return self.reply(result)
         return self.reply({}, 404)
 

@@ -12,7 +12,7 @@ let takes = [], current, capture, busy = false;
 
 async function api(path, body) {
   const res = await fetch(base + path, body === undefined ? {} : {method: 'POST', body});
-  if (!res.ok) throw new Error('Local request failed');
+  if (!res.ok) throw Object.assign(new Error('Local request failed'), {status: res.status});
   return res.json();
 }
 
@@ -23,7 +23,8 @@ function error(text = '') {
 
 function lock(value) {
   busy = value;
-  for (const id of ['record', 'library', 'recover', 'export', 'engine', 'folder']) $(id).disabled = busy;
+  for (const id of ['record', 'library', 'recover', 'export', 'engine', 'folder', 'original', 'openExport', 'trash', 'remove', 'undo', 'copyPath']) $(id).disabled = busy;
+  library.disabled = busy || !takes.length;
 }
 
 function time(ms) {
@@ -45,8 +46,9 @@ function row(parent, ms, label) {
   stamp.textContent = time(ms);
   button.append(stamp, label);
   button.disabled = !current.ready;
-  button.onclick = () => jump(ms);
+  button.onclick = () => { if (!busy) { cancelPlace(); jump(ms); } };
   parent.append(button);
+  return button;
 }
 
 function listMarks() {
@@ -57,7 +59,11 @@ function listMarks() {
       'Click the live picture to select a screenshot for export.';
     return;
   }
-  current.marks.forEach((m, i) => row($('marks'), m.ms, 'Mark ' + (i + 1)));
+  current.marks.forEach((m, i) => {
+    const pending = m.x === undefined;
+    const button = row($('marks'), m.ms, (pending ? current.ready ? 'Place ' : 'Time ' : 'Mark ') + (i + 1));
+    if (pending) button.onclick = () => place(i);
+  });
 }
 
 // Object-fit contains the picture inside the video element, possibly with bars.
@@ -82,6 +88,7 @@ function paint(ms) {
   Array.from($('marks').children).forEach((el, i) => el.classList.toggle('active', active.includes(i)));
   for (const i of active) {
     const m = current.marks[i];
+    if (m.x === undefined) continue;
     const pin = document.createElement('div');
     pin.className = 'pin';
     pin.style.left = (left + m.x * w) + 'px';
@@ -114,6 +121,7 @@ video.onseeked = video.ontimeupdate = video.onresize = refresh;
 new ResizeObserver(refresh).observe(video);
 
 function reset(take) {
+  cancelPlace();
   current = take;
   video.pause();
   video.srcObject = null;
@@ -124,8 +132,17 @@ function reset(take) {
   $('overlay').replaceChildren();
   lastPins = undefined;
   $('clock').textContent = $('size').textContent = '';
-  $('model').hidden = $('export').hidden = $('folder').hidden = $('recover').hidden = $('transcript').hidden = true;
+  $('copyPath').textContent = 'Copy path';
+  $('model').hidden = $('export').hidden = $('openExport').hidden = $('files').hidden = $('unfinished').hidden = true;
+  $('recover').hidden = $('transcript').hidden = true;
   listMarks();
+}
+
+function title(t) {
+  const state = t.active ? 'Recording' : !t.ready ? 'Interrupted' : t.exported ? 'Exported' : '';
+  const date = new Date(t.created).toLocaleString(undefined, {dateStyle: 'medium', timeStyle: 'medium'});
+  return [date, t.marks.length + (t.marks.length === 1 ? ' mark' : ' marks'),
+    (t.size / 1e6).toFixed(2) + ' MB', state, t.id.slice(0, 6)].filter(Boolean).join(' · ');
 }
 
 async function libraryView(id) {
@@ -134,31 +151,38 @@ async function libraryView(id) {
     takes = await api('takes');
     library.replaceChildren(new Option('Saved recordings · ' + takes.length, ''));
     library.firstChild.disabled = true;
-    for (const t of takes) {
-      const title = new Date(t.created).toLocaleString() + (t.ready ? '' : ' · Interrupted');
-      library.add(new Option(title, t.id));
-    }
-    const take = id ? takes.find(t => t.id === id) : takes[0];
+    for (const t of takes) library.add(new Option(title(t), t.id));
+    const take = takes.find(t => t.id === id) || takes[0];
     reset(take);
+    library.title = take ? title(take) : 'Saved recordings';
     if (!take) {
       $('status').textContent = 'Ready';
+      $('hint').textContent = 'On niri, choose Move recorder aside after recording starts.';
       return;
     }
     library.value = take.id;
+    $('files').hidden = take.active;
+    $('location').textContent = take.location + (take.ready ? '/take.webm' : '');
+    $('original').hidden = !take.ready;
+    $('size').textContent = (take.size / 1e6).toFixed(2) + ' MB';
     if (!take.ready) {
-      $('status').textContent = 'Interrupted';
-      $('recover').hidden = false;
-      $('hint').textContent = 'Recover saved chunks only if the recording has stopped.';
+      $('status').textContent = take.active ? 'In use' : 'Interrupted';
+      $('unfinished').hidden = false;
+      $('unfinishedTitle').textContent = take.active ? 'Recording in another tab' : 'Recording interrupted';
+      $('unfinishedHelp').textContent = take.active
+        ? 'Stop and save there, then reload here. If the tab crashed, restart the local server after all recordings stop.'
+        : 'Try recovering saved chunks, or move this recording to Trash.';
+      $('recover').hidden = take.active;
+      $('hint').textContent = take.active ? 'Recording protected' : 'The last few seconds may be missing.';
       return;
     }
     $('status').textContent = 'Replay';
     video.muted = false;
     video.controls = true;
     video.src = base + take.id + '/take.webm';
-    video.hidden = $('folder').hidden = false;
-    $('size').textContent = (take.size / 1e6).toFixed(2) + ' MB';
-    $('hint').textContent = 'Select a timestamp to jump to it.';
-    $('export').hidden = take.exported;
+    video.hidden = false;
+    $('openExport').hidden = !take.exported;
+    reviewHint();
     if (!take.exported) {
       const models = await api('engines');
       const select = $('engine');
@@ -175,7 +199,7 @@ async function libraryView(id) {
       const name = {small: 'Whisper small', turbo: 'Whisper Turbo', parakeet: 'Parakeet v3'};
       $('hint').textContent = engine && requested && requested !== engine
         ? name[requested] + ' failed. Export saved with ' + name[engine] + '.'
-        : 'Export saved locally' + (name[engine] ? ' with ' + name[engine] : '') + '. Open the folder for images and text.';
+        : 'Export saved locally' + (name[engine] ? ' with ' + name[engine] : '') + '.';
     }
   } catch {
     error('Cannot load the local library. Relaunch Pointtake.');
@@ -191,27 +215,68 @@ function enqueue(c, action, data) {
   });
 }
 
-function addMark(c, ms, x, y) {
+function addMark(c, ms, x, y, token) {
   const mark = {ms: Math.round(ms), x, y};
   c.take.marks.push(mark);
-  enqueue(c, 'mark', JSON.stringify(mark));
+  enqueue(c, 'mark', JSON.stringify({...mark, token}));
   listMarks();
 }
 
+const shortcut = document.createElement('p');
+shortcut.hidden = true;
+$('marks').before(shortcut);
+async function showBinding() {
+  try {
+    const keys = await api('binding');
+    shortcut.hidden = !keys;
+    shortcut.textContent = 'Optional shortcut · ' + keys;
+    return Boolean(keys);
+  } catch {
+    shortcut.hidden = false;
+    shortcut.textContent = 'Shortcut unavailable. Restart the Pointtake server after updates.';
+    return false;
+  }
+}
+window.addEventListener('focus', showBinding);
+showBinding();
+
+function markHint(c) {
+  const advice = c.panel === false ? 'Floating Mark unavailable. Check Wayland and GTK4 Layer Shell.' :
+    c.panel ? 'Use floating Mark over the app. Drag around ' +
+      (c.tab ? 'the visible tab content' : 'the shared picture') + ' if asked, then click the target.' :
+      'Starting floating Mark…';
+  $('hint').textContent = advice + (c.mode === 'display' ? ' Display capture includes feedback.' : '') +
+    (c.resized ? ' Size changed. Align again.' : '') + ' Or click the preview.';
+}
+
 async function listen(c, idle) {
-  const hint = $('hint');
   const track = c.screen.getVideoTracks()[0];
   const scope = track.getSettings().displaySurface;
-  if (!['window', 'monitor'].includes(scope) || !await idle || c.stopping) return;
+  c.tab = scope === 'browser';
+  const locate = ['window', 'monitor'].includes(scope) && await idle;
+  if (!await showBinding() || c.stopping) return;
   const controller = c.pointer = new AbortController();
   const width = video.videoWidth, height = video.videoHeight;
+  let size = [width, height];
+  let bounds = Promise.resolve();
+  const updateBounds = () => {
+    bounds = bounds.then(() => {
+      if (!c.stopping) return api(c.take.id + '/bounds', JSON.stringify(size));
+    }).catch(() => {});
+  };
   const resized = () => {
-    if (video.videoWidth !== width || video.videoHeight !== height) controller.abort();
+    if (video.videoWidth && video.videoHeight &&
+        (video.videoWidth !== size[0] || video.videoHeight !== size[1])) {
+      size = [video.videoWidth, video.videoHeight];
+      if (c.panel) updateBounds();
+      c.resized = true;
+      if (c.mode) markHint(c);
+    }
   };
   video.addEventListener('resize', resized);
   try {
     const response = await fetch(base + c.take.id + '/points', {
-      method: 'POST', body: JSON.stringify([width, height]), signal: controller.signal
+      method: 'POST', body: JSON.stringify({frame: [width, height], locate, tab: c.tab}), signal: controller.signal
     });
     if (!response.ok) return;
     const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
@@ -222,36 +287,148 @@ async function listen(c, idle) {
       const lines = (buffer + value).split('\n');
       buffer = lines.pop();
       for (const line of lines) {
-        const {ready, at, x, y} = JSON.parse(line);
+        const {ready, at, x, y, token, panel, aligned} = JSON.parse(line);
+        if (panel !== undefined) {
+          c.panel = panel;
+          if (panel && c.resized) updateBounds();
+          if (panel) syncPanelTheme();
+          markHint(c);
+          continue;
+        }
         if (ready) {
-          hint.textContent = 'Use your niri mark shortcut over the focused full-screen window, or click here in the preview.';
+          c.mode = ready;
+          markHint(c);
           continue;
         }
         const ms = at - c.epoch;
-        if (track.muted || ms < 0 || Math.abs(ms - (performance.now() - c.start)) > 1500 ||
-            !(x >= 0 && x < 1 && y >= 0 && y < 1)) continue;
-        addMark(c, ms, x, y);
+        if (track.muted || track.readyState !== 'live' || c.stopping ||
+            ms < 0 || Math.abs(ms - (performance.now() - c.start)) > 1500) continue;
+        resized();
+        const stale = aligned ? aligned[0] !== size[0] || aligned[1] !== size[1] : c.resized;
+        if (stale || x === undefined) addMark(c, ms, undefined, undefined, token);
+        else if (x >= 0 && x < 1 && y >= 0 && y < 1) addMark(c, ms, x, y, token);
       }
     }
   } catch {
-    // The shortcut is optional. Losing it must never interrupt the recording.
+    // The desktop control is optional. Losing it must never interrupt the recording.
   } finally {
     controller.abort();
+    c.mode = null;
     video.removeEventListener('resize', resized);
-    if (capture === c && !c.stopping) hint.textContent = 'Click the picture to mark what you mean.';
+    if (capture === c && !c.stopping) {
+      $('hint').textContent = 'Desktop marking disconnected. Check for another recording or restart the server after saving. Click the preview.';
+    }
   }
 }
 
-video.onclick = event => {
+function reviewHint() {
+  const pending = current.marks.some(m => m.x === undefined);
+  $('export').hidden = current.exported;
+  $('export').textContent = pending ? 'Resolve saved times' : 'Export locally';
+  $('hint').textContent = pending ? 'Choose Place and click the paused picture, or skip a stray time before export.' :
+    'Select a timestamp to jump to it.';
+}
+
+let placing = null;
+const skip = document.createElement('button');
+skip.hidden = true;
+skip.textContent = 'Skip this time';
+$('export').before(skip);
+skip.onclick = () => savePosition();
+
+async function savePosition(x, y) {
+  if (busy || !placing || placing.take !== current || capture) return;
+  const {take, index} = placing;
+  const ms = take.marks[index].ms;
+  lock(true);
+  error();
+  try {
+    const updated = await api(take.id + (x === undefined ? '/skip' : '/place'),
+      JSON.stringify({index, ms, x, y}));
+    if (current !== take) return;
+    current = updated;
+    library.selectedOptions[0].text = library.title = title(updated);
+    if (placing) cancelPlace();
+    else reviewHint();
+    listMarks();
+    lastPins = undefined;
+    refresh();
+  } catch {
+    error('Mark not updated. Reload the recording and try again.');
+  } finally { lock(false); }
+}
+
+function cancelPlace() {
+  if (placing === null) return;
+  placing = null;
+  skip.hidden = true;
+  video.controls = true;
+  $('stage').classList.remove('live');
+  reviewHint();
+}
+
+function place(index) {
+  if (busy || capture) return;
+  const cancel = placing?.index === index;
+  cancelPlace();
+  if (cancel) return;
+  placing = {take: current, index};
+  skip.hidden = false;
+  video.controls = false;
+  jump(current.marks[index].ms);
+  $('stage').classList.add('live');
+  $('hint').textContent = 'Click the picture to place mark ' + (index + 1) + '. Press Escape to cancel.';
+}
+
+window.addEventListener('keydown', e => { if (e.key === 'Escape') cancelPlace(); });
+video.onclick = async event => {
   const c = capture;
-  if (!c || c.recorder?.state !== 'recording') return;
   const {w, h, left, top} = picture();
   const x = (event.offsetX - left) / w, y = (event.offsetY - top) / h;
   if (!(x >= 0 && x <= 1 && y >= 0 && y <= 1)) return;
-  addMark(c, performance.now() - c.start, x, y);
+  if (c?.recorder?.state === 'recording') {
+    addMark(c, performance.now() - c.start, x, y);
+  } else if (placing !== null && !busy && video.paused && !video.seeking && video.readyState >= 2) {
+    const ms = current.marks[placing.index].ms;
+    if (Math.abs(video.currentTime - Math.min(ms / 1000, video.duration)) > .005) {
+      error('Frame changed. Cancel and select Place again.');
+      return;
+    }
+    await savePosition(x, y);
+  }
 };
 
+async function offerMove(c) {
+  if (!matchMedia('(display-mode: standalone)').matches ||
+      !await api('workspace').catch(() => false) || c.stopping) return;
+  const button = $('aside'), help = $('asideHelp');
+  button.hidden = help.hidden = false;
+  button.disabled = false;
+  help.textContent = 'Return via niri overview → Pointtake → Stop & save.';
+  button.onclick = async () => {
+    if (c.stopping) return;
+    button.disabled = true;
+    const title = document.title;
+    const marker = crypto.randomUUID().replaceAll('-', '');
+    document.title = 'Pointtake ' + marker;
+    try {
+      const message = await api(c.take.id + '/aside', c.take.owner + '/' + marker);
+      if (!c.stopping) {
+        help.textContent = message || 'Recorder moved. Stop & save here when done.';
+        button.hidden = !message;
+      }
+    } catch {
+      if (!c.stopping) help.textContent = 'Move unavailable. Keep recording here.';
+    } finally {
+      document.title = title;
+      button.disabled = false;
+    }
+  };
+}
+
 function release(c) {
+  $('aside').hidden = $('asideHelp').hidden = true;
+  $('aside').onclick = null;
   c.pointer?.abort();
   for (const stream of [c.screen, c.mic]) stream?.getTracks().forEach(t => t.stop());
   c.context?.close();
@@ -272,8 +449,8 @@ async function finish(c) {
   stop(c);
   await c.pending;
   try {
+    await api(c.take.id + (c.failed ? '/release' : '/finish'), c.take.owner);
     if (c.failed) throw new Error();
-    await api(c.take.id + '/finish', '');
   } catch {
     error('Save interrupted. Check free space and try recovering the saved chunks.');
   }
@@ -284,6 +461,8 @@ async function finish(c) {
 async function record() {
   lock(true);
   error();
+  $('notice').hidden = true;
+  cancelPlace();
   video.pause();
   const c = capture = {pending: Promise.resolve()};
   const previous = current?.id;
@@ -319,7 +498,7 @@ async function record() {
     const recorder = c.recorder = new MediaRecorder(new MediaStream([screen, mic]), {
       mimeType, videoBitsPerSecond: 1100000, audioBitsPerSecond: 48000
     });
-    c.take = await api('new', '');
+    c.take = await api('new', 'record');
     if (c.stopping) throw new Error();
     current = c.take;
     listMarks();
@@ -334,10 +513,12 @@ async function record() {
     $('record').hidden = true;
     $('stop').hidden = $('meter').hidden = false;
     $('status').textContent = 'Recording · Mic';
+    offerMove(c);
     $('hint').textContent = 'Click the picture to mark what you mean.';
     listen(c, idle);
   } catch {
     release(c);
+    if (c.take) await api(c.take.id + '/release', c.take.owner).catch(() => {});
     capture = null;
     await libraryView(previous);
     error('Recording did not start. Use Chrome, choose a source and allow microphone access.');
@@ -347,9 +528,95 @@ async function record() {
 $('record').onclick = record;
 $('stop').onclick = () => stop(capture);
 library.onchange = () => { error(); libraryView(library.value); };
-$('folder').onclick = () => api(current.id + '/open', '').catch(() => error('Cannot open folder.'));
+for (const [id, action] of [['folder', 'folder'], ['original', 'original'], ['openExport', 'open-export']]) {
+  $(id).onclick = async () => {
+    error();
+    lock(true);
+    try {
+      await api(current.id + '/' + action, '');
+    } catch {
+      error('Could not open ' + (id === 'original' ? 'take.webm' : id === 'folder' ? 'the recording folder' : 'the export folder') +
+        '. Check the location below and your default apps.');
+    } finally { lock(false); }
+  };
+}
+
+$('copyPath').onclick = async () => {
+  const take = current;
+  try {
+    await navigator.clipboard.writeText($('location').textContent);
+    if (current === take) $('copyPath').textContent = 'Copied';
+  } catch {
+    error('Could not copy automatically. Select the location to copy it manually.');
+  }
+};
+
+$('remove').onclick = () => {
+  video.pause();
+  $('selection').textContent = title(current);
+  $('confirm').showModal();
+};
+$('cancel').onclick = () => $('confirm').close();
+$('move').onclick = () => {
+  $('confirm').close();
+  move(current.id, 'trash');
+};
+
+async function move(id, action) {
+  if (busy) return;
+  lock(true);
+  error();
+  $('notice').hidden = true;
+  try {
+    await api(id + '/' + action, '');
+    const removed = action === 'trash';
+    $('message').textContent = removed ? 'Recording moved to Trash.' : 'Recording restored.';
+    $('undo').hidden = !removed;
+    $('undo').onclick = () => move(id, 'restore');
+    $('notice').hidden = false;
+    await libraryView(removed ? null : id);
+    $(removed ? 'undo' : 'library').focus();
+  } catch (e) {
+    error(e.status === 409 ? 'Recording in use or destination already exists. Check both folders before retrying.' :
+      e.status === 404 ? 'Recording no longer there. Check the library and Trash.' :
+      'Could not move the recording. Check folder permissions and available space.');
+    await libraryView(current?.id);
+  }
+}
+
+$('trash').onclick = async () => {
+  video.pause();
+  const select = $('removed');
+  $('binLabel').hidden = $('restore').hidden = true;
+  $('binStatus').textContent = 'Loading…';
+  $('bin').showModal();
+  lock(true);
+  try {
+    const rows = await api('trash');
+    select.replaceChildren(...rows.map(t => new Option(title(t), t.id)));
+    $('binLabel').hidden = $('restore').hidden = !rows.length;
+    $('binStatus').textContent = rows.length ? '' : 'Trash is empty.';
+    if (rows.length && $('bin').open) select.focus();
+  } catch {
+    $('binStatus').textContent = 'Cannot read Trash. Check that the Trash folder is private and accessible.';
+  } finally { lock(false); }
+};
+$('closeBin').onclick = () => $('bin').close();
+$('restore').onclick = () => {
+  $('bin').close();
+  move($('removed').value, 'restore');
+};
+
 for (const [id, action] of [['export', 'export'], ['recover', 'finish']]) {
   $(id).onclick = async () => {
+    if (id === 'export') {
+      const first = current.marks.findIndex(m => m.x === undefined);
+      if (first >= 0) {
+        cancelPlace();
+        place(first);
+        return;
+      }
+    }
     error();
     lock(true);
     $('status').textContent = id === 'export' ? 'Transcribing locally…' : 'Recovering…';
@@ -365,3 +632,22 @@ for (const [id, action] of [['export', 'export'], ['recover', 'finish']]) {
 window.onbeforeunload = e => { if (capture) e.preventDefault(); };
 window.addEventListener('pagehide', () => { if (capture) stop(capture); });
 libraryView();
+
+// On Linux the portal can change independently of Chrome's media query.
+const darkMode = matchMedia('(prefers-color-scheme: dark)');
+function syncPanelTheme() {
+  const c = capture;
+  if (!c?.panel || c.stopping) return;
+  const theme = document.documentElement.style.colorScheme || (darkMode.matches ? 'dark' : 'light');
+  if (theme === c.panelTheme) return;
+  c.panelTheme = theme;
+  api(c.take.id + '/panel-theme', theme).catch(() => { c.panelTheme = null; });
+}
+darkMode.addEventListener('change', syncPanelTheme);
+async function syncTheme() {
+  const theme = await api('theme').catch(() => null);
+  document.documentElement.style.colorScheme = theme || '';
+  syncPanelTheme();
+  setTimeout(syncTheme, 5000);
+}
+syncTheme();

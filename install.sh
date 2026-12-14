@@ -40,13 +40,13 @@ else
     verify "$app/$model" "$checksum"
 fi
 
-install -m 644 pointtake.py media.py pointer.py "$app/"
+install -m 644 pointtake.py media.py pointer.py controls.py workspace.py "$app/"
 install -m 644 web/* "$app/web/"
 cat > "$bin/pointtake" <<'LAUNCH'
 #!/bin/sh
 export PATH="$PATH:/opt/homebrew/bin:/usr/local/bin"
-if [ "${1:-}" = --mark ]; then
-    exec /usr/bin/python3 "$HOME/.local/opt/pointtake/pointer.py"
+if [ "${1:-}" = --mark ] || [ "${1:-}" = --mark-time ]; then
+    exec /usr/bin/python3 "$HOME/.local/opt/pointtake/pointer.py" "$1"
 fi
 exec python3 "$HOME/.local/opt/pointtake/pointtake.py" "$@"
 LAUNCH

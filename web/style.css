@@ -1,29 +1,48 @@
+/* The portal can override the browser default through color-scheme. */
+:root {
+  color-scheme: light dark;
+  --page: light-dark(#f5f7f6, #101818);
+  --surface: light-dark(#fff, #192525);
+  --ink: light-dark(#172f30, #edf6f5);
+  --muted: light-dark(#455e5d, #b3c9c6);
+  --edge: light-dark(#d6dfdd, #364a48);
+  --control: light-dark(#819793, #708d89);
+  --hover: light-dark(#e4efed, #2b403e);
+  --accent: light-dark(#115c55, #88dfca);
+  --strong: light-dark(#0c4642, #a5eedc);
+  --danger: light-dark(#982b21, #ffada6);
+  accent-color: var(--accent);
+}
+@media (prefers-color-scheme: dark) {
+  :root { color-scheme: dark light }
+}
 * { box-sizing: border-box }
 [hidden] { display: none !important }
-body { margin: 0; background: #f5f7f6; color: #172f30; font: 16px/1.5 system-ui, sans-serif }
+body { margin: 0; background: var(--page); color: var(--ink); font: 16px/1.5 system-ui, sans-serif }
 header, .bar, h1 { display: flex; align-items: center; gap: 14px; flex-wrap: wrap }
-header { background: white; padding: 16px 3vw; border-bottom: 1px solid #d6dfdd }
+header { background: var(--surface); padding: 16px 3vw; border-bottom: 1px solid var(--edge) }
 h1 { margin: 0 auto 0 0; font-size: 22px; gap: 9px; letter-spacing: -.6px }
 h2 { font-size: 17px; margin: 0 0 14px }
-button, select { font: inherit; color: inherit; background: white; cursor: pointer; border: 1px solid #c6d4d1; border-radius: 9px; padding: 9px 16px }
-select { max-width: min(100%, 340px) }
+button, select { font: inherit; color: inherit; background: var(--surface); cursor: pointer; border: 1px solid var(--control); border-radius: 9px; padding: 9px 16px }
+select { max-width: 100%; text-overflow: ellipsis }
+button svg { width: 18px; height: 18px; vertical-align: -4px; margin-right: 7px; stroke: currentColor; fill: none; stroke-width: 1.8; stroke-linejoin: round; stroke-linecap: round }
 button { font-weight: 600 }
-button:hover:enabled, select:hover { background: #e4efed }
+button:hover:enabled, select:hover { background: var(--hover) }
 button:disabled, select:disabled { opacity: .6; cursor: default }
-button.primary, button.primary:hover:enabled { color: white; background: #115c55; border-color: transparent }
-button.primary:hover:enabled { background: #0c4642 }
-#record:before, #stop:before { content: ""; display: inline-block; vertical-align: 1px; width: 10px; height: 10px; background: #ffada6; border-radius: 50%; margin-right: 9px }
+button.primary, button.primary:hover:enabled { color: var(--surface); background: var(--accent); border-color: transparent }
+button.primary:hover:enabled { background: var(--strong) }
+#record:before, #stop:before { content: ""; display: inline-block; vertical-align: 1px; width: 10px; height: 10px; background: light-dark(#ffada6, #8d161c); border-radius: 50%; margin-right: 9px }
 #stop { color: white; background: #ad2525; border-color: transparent }
 #stop:before { background: white; border-radius: 2px }
 #stop:hover:enabled { background: #921622 }
 main { margin: 0 3vw }
-.bar { padding: 16px 0; color: #4b6261; font-size: 15px }
+.bar { padding: 16px 0; color: var(--muted); font-size: 15px }
 #hint { flex: 1; min-width: 180px }
 #clock, .time { font-variant-numeric: tabular-nums }
 #size { margin-left: auto }
-#error { background: #ffebe3; padding: 12px; color: #8c241a; border-radius: 10px }
+#error { background: light-dark(#ffebe3, #492325); padding: 12px; color: var(--danger); border-radius: 10px }
 .layout { display: grid; grid-template-columns: minmax(0, 1fr) clamp(230px, 22vw, 350px); gap: 20px }
-#stage { position: relative; display: grid; place-items: center; background: #101e22; color: #e9f4f3; border-radius: 14px; overflow: hidden; height: clamp(320px, min(43vw, 100vh - 245px), 86vh) }
+#stage { position: relative; display: grid; place-items: center; background: #101e22; color: #e9f4f3; border-radius: 14px; overflow: hidden; height: clamp(320px, min(43vw, 100vh - 330px), 86vh) }
 #welcome { max-width: 430px; padding: 18px; text-align: center }
 #welcome h2 { font-size: 25px; margin: 12px 0 }
 #welcome p { color: #cbd9dc }
@@ -33,20 +52,51 @@ video { position: absolute; width: 100%; height: 100%; object-fit: contain }
 #overlay { position: absolute; inset: 0; pointer-events: none; overflow: hidden }
 .pin { display: grid; place-items: center; position: absolute; width: 36px; height: 36px; transform: translate(-50%, -50%); border: 4px solid #ffca28; border-radius: 50%; box-shadow: 0 0 0 2px #151c21, inset 0 0 0 2px #151c21 }
 .pin b { position: absolute; left: 28px; bottom: 25px; color: #15252a; background: #ffca28; border-radius: 20px; padding: 0 6px; font-size: 14px }
-aside { background: white; padding: 18px; border: 1px solid #d6dfdd; border-radius: 14px; max-height: max(320px, 100vh - 170px); overflow: auto; overflow-wrap: anywhere }
-#marks, #speech { color: #4b6261; font-size: 15px }
+aside { background: var(--surface); padding: 18px; border: 1px solid var(--edge); border-radius: 14px; max-height: max(320px, 100vh - 170px); overflow: auto; overflow-wrap: anywhere }
+#marks, #speech { color: var(--muted); font-size: 15px }
 aside button { display: flex; width: 100%; gap: 12px; padding: 10px; text-align: left; border: none; font-weight: 400 }
-aside button.active { background: #fff1b7; color: #172f30; opacity: 1 }
-.time { color: #115c55; font-weight: 650 }
-#transcript { border-top: 1px solid #d6dfdd; padding-top: 18px; margin-top: 18px }
+aside button.active { background: light-dark(#fff1b7, #534216); color: var(--ink); opacity: 1 }
+.time { color: var(--accent); font-weight: 650 }
+#transcript { border-top: 1px solid var(--edge); padding-top: 18px; margin-top: 18px }
 #speech button { display: block }
 #speech span { display: block; font-size: 13px }
 @media (max-width: 850px) {
-  .layout { grid-template-columns: 1fr; gap: 0 }
-  #stage { height: max(265px, min(58vw, 65vh)) }
+  .layout { grid-template-columns: minmax(0, 1fr); gap: 0 }
+  #stage { height: max(300px, min(58vw, 65vh)) }
   aside { max-height: none }
   header, .bar { gap: 8px; padding-block: 10px }
   header select { order: 3; width: 100%; max-width: none }
   #welcome img { width: 40px; height: 40px }
   #welcome h2 { margin: 4px 0; font-size: 21px }
+}
+
+:focus-visible { outline: 3px solid var(--accent); outline-offset: 3px }
+header select { min-width: 0; flex: 0 1 min(55vw, 560px); font-size: 15px }
+.path { display: flex; align-items: center; gap: 12px }
+#copyPath { font-size: 13px; padding: 5px 7px; border: 0; background: transparent; color: var(--accent); white-space: nowrap }
+#copyPath:hover { background: var(--hover) }
+#files { border-top: 1px solid var(--edge); padding-bottom: 18px }
+#files .bar { padding-bottom: 8px }
+#remove { margin-inline-start: auto }
+.danger { color: var(--danger) }
+.danger:hover:enabled { background: light-dark(#ffebe3, #492325) }
+#location { display: block; font-size: 13px; overflow-wrap: anywhere; color: var(--muted); user-select: all }
+#unfinished { max-width: 440px; padding: 18px; text-align: center }
+#notice { display: flex; align-items: center; gap: 12px; background: var(--hover); border-radius: 10px; padding: 10px 16px; margin-bottom: 16px }
+dialog { background: var(--surface); color: var(--ink); width: min(94vw, 570px); border: 1px solid var(--edge); padding: 24px; border-radius: 16px }
+dialog::backdrop { background: #04101099 }
+dialog h2 { font-size: 21px }
+dialog p { color: var(--muted) }
+dialog .bar { padding-bottom: 0; justify-content: flex-end }
+#removed { display: block; margin-top: 6px; width: 100%; max-width: none }
+@media (max-width: 950px) {
+  header select { order: 3; flex-basis: 100%; max-width: none }
+  #remove { margin-inline-start: 0 }
+}
+@media (max-width: 420px) {
+  h1 { font-size: 18px; gap: 5px }
+  button, select { padding: 8px 10px }
+  #stage { height: 340px }
+  header select { font-size: 14px }
+  header button svg { display: none }
 }

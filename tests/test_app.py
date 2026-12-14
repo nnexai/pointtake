@@ -174,7 +174,9 @@ class LocalServerTests(unittest.TestCase):
         self.assertEqual(timeline["segments"][0]["marks"], [1, 2])
         self.assertEqual(timeline["marks"][0], dict(ms=100, kind="frame", frame_ms=80,
                                                      image="mark-001.jpg", id=1, segment=1))
-        self.assertIn("whole frame", (folder / "export/walkthrough.md").read_text())
+        text = (folder / "export/walkthrough.md").read_text()
+        self.assertIn("whole frame", text)
+        self.assertIn("[Frame 1](mark-001.jpg) [Mark 2](mark-002.jpg)", text)
 
     def test_skip_only_matching_unplaced_time_before_export(self):
         take = json.loads(self.request("/test/new", b""))

@@ -29,7 +29,7 @@ devices.getDisplayMedia = async options => {
     if (track.readyState === 'live') setTimeout(draw, 50);
   };
   draw();
-  track.getSettings = () => ({displaySurface: window.actual || requested});
+  track.getSettings = () => ({displaySurface: window.actual});
   streams.push(stream);
   return stream;
 };
@@ -72,13 +72,14 @@ def check(root, page):
         page.evaluate("window.denyMic = false")
 
         for source, actual in [("browser", "browser"), ("window", "window"),
-                               ("monitor", "monitor"), ("window", "monitor")]:
+                               ("browser", None), ("monitor", "monitor"), ("window", "monitor")]:
             page.evaluate("v => { window.actual = v }", actual)
             page.click(f'[data-surface="{source}"]')
             page.wait_for_selector("#float:visible")
             assert page.evaluate("requested") == source
             assert page.evaluate("current.surface") == actual
-            screen = actual == "monitor"
+            # With no surface metadata even a preferred tab could be a display.
+            screen = actual in ("monitor", None)
             assert page.is_visible("#shield") == screen
             assert page.is_visible("#video") != screen
             page.click("#togglePreview")

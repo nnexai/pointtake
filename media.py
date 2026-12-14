@@ -171,8 +171,12 @@ def write_report(dest, rows, marks, overview, engine="small", requested="small",
               "engine": engine, "requested_engine": requested, "transcript_version": transcript_version}
     (dest / "timeline.json").write_text(json.dumps(report, indent=2, ensure_ascii=False))
     lines = ["# Walkthrough", "", "## Speech", ""]
+
+    def label(mark):
+        return ("Frame" if mark.get("kind") == "frame" else "Mark") + f" {mark['id']}"
+
     for i, row in enumerate(rows, 1):
-        links = " ".join(f"[Mark {n}]({marks[n-1]['image']})" for n in row["marks"])
+        links = " ".join(f"[{label(marks[n-1])}]({marks[n-1]['image']})" for n in row["marks"])
         start, end = timestamp(row["start_ms"]), timestamp(row["end_ms"])
         # Keep recognized speech literal even in a Markdown preview.
         speech = html.escape(row["text"]).replace("[", "&#91;").replace("]", "&#93;")
@@ -183,7 +187,7 @@ def write_report(dest, rows, marks, overview, engine="small", requested="small",
         ref = f"speech {m['segment']}" if "segment" in m else "no nearby speech"
         location = ("whole frame" if m.get("kind") == "frame" else
                     f"at ({m['x']:.1%}, {m['y']:.1%})")
-        lines.append(f"- [{timestamp(m['ms'])} · Mark {m['id']}]({m['image']}) {location} · {ref}")
+        lines.append(f"- [{timestamp(m['ms'])} · {label(m)}]({m['image']}) {location} · {ref}")
     if overview:
         lines.append(f"- [Midpoint]({overview['image']}) at {timestamp(overview['frame_ms'])}")
     (dest / "walkthrough.md").write_text("\n".join(lines) + "\n")

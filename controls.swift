@@ -17,7 +17,7 @@ final class Guide: NSView {
     let bar = makePanel(), cover = makePanel()
     let status = NSTextField(labelWithString: "REC")
     let help = NSTextField(labelWithString: "")
-    let align = NSButton()
+    let align = NSButton(title: "Redraw area", target: nil, action: nil)
     var size = [Int]()
     var monitor = false, tab = false, savingTime = false
     var started = 0.0, resumeClock = 0.0
@@ -81,17 +81,16 @@ final class Guide: NSView {
                              userInfo: nil, repeats: true)
         status.alignment = .center
         status.font = .boldSystemFont(ofSize: 13)
-        status.textColor = .white
         status.widthAnchor.constraint(equalToConstant: 104).isActive = true
         let stop = NSButton(title: "Stop & save", target: self, action: #selector(stopRecording))
         stop.bezelColor = .systemRed
         let stack = NSStackView(views: [status, mark, time, align, stop])
         stack.edgeInsets = NSEdgeInsets(top: 7, left: 12, bottom: 7, right: 10)
         stack.wantsLayer = true
-        stack.layer?.backgroundColor = NSColor(calibratedRed: 0.06, green: 0.17, blue: 0.19, alpha: 1).cgColor
         stack.layer?.cornerRadius = 12
         bar.setContentSize(stack.fittingSize)
         bar.contentView = stack
+        setTheme("dark")
         moveBar(to: screens.contains(screen) ? screen : screens.first ?? screen)
         bar.isMovableByWindowBackground = true
         bar.orderFrontRegardless()
@@ -104,14 +103,26 @@ final class Guide: NSView {
         addSubview(help)
     }
 
+    func setTheme(_ theme: String) {
+        let light = theme == "light"
+        bar.appearance = NSAppearance(named: light ? .aqua : .darkAqua)
+        let ink = NSColor(calibratedRed: 0.06, green: 0.17, blue: 0.19, alpha: 1)
+        status.textColor = light ? ink : .white
+        bar.contentView?.layer?.backgroundColor = (light ? NSColor.white : ink).cgColor
+    }
+
     override func hitTest(_ point: NSPoint) -> NSView? { self }
     override func resetCursorRects() { addCursorRect(bounds, cursor: .crosshair) }
 
-    func prompt(_ text: String) {
-        help.stringValue = "  \(text)   Right-click to cancel.  "
-        help.sizeToFit()
-        let y = (area?.midY ?? 0) < bounds.midY ? bounds.height - 70 : 50
+    func moveHelp(toTop: Bool) {
+        let y = toTop ? 50 : bounds.height - 70
         help.setFrameOrigin(NSPoint(x: bounds.midX - help.frame.width / 2, y: y))
+    }
+
+    func prompt(_ text: String) {
+        help.stringValue = "  \(text)   Click here to move help. Right-click to cancel.  "
+        help.sizeToFit()
+        moveHelp(toTop: (area?.midY ?? 0) >= bounds.midY)
         needsDisplay = true
         timer?.invalidate()
         timer = Timer.scheduledTimer(withTimeInterval: 15, repeats: false) { [weak self] _ in
@@ -197,7 +208,12 @@ final class Guide: NSView {
 
     override func mouseDown(with event: NSEvent) {
         guard hit == nil else { return }
-        start = convert(event.locationInWindow, from: nil)
+        let point = convert(event.locationInWindow, from: nil)
+        if help.frame.contains(point) {
+            moveHelp(toTop: help.frame.midY >= bounds.midY)
+            return
+        }
+        start = point
         pressed = Date().timeIntervalSince1970 * 1000
     }
 
@@ -235,7 +251,9 @@ final class Guide: NSView {
     }
 
     func receive(_ message: [String: Any]) {
-        if let frame = message["frame"] as? [Int] {
+        if let theme = message["theme"] as? String {
+            setTheme(theme)
+        } else if let frame = message["frame"] as? [Int] {
             size = frame
             area = nil
             updateAlignment()

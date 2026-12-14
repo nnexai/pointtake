@@ -89,7 +89,7 @@ def check(root, page):
         expect(page.locator("#saved")).to_contain_text("Parakeet v3")
         expect(page.locator("#hint")).to_contain_text("New transcript saved")
         other.click("#transcribe")
-        expect(other.locator("#error")).to_contain_text("Another tab saved changes")
+        expect(other.locator("#error")).to_contain_text("Another window saved changes")
         expect(other.locator("#saved")).to_contain_text("Parakeet v3")
         page.select_option("#engine", "turbo")
         expect(page.locator("#hint")).to_contain_text("Retranscribe to use Whisper Turbo")

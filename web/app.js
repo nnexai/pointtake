@@ -175,20 +175,28 @@ function title(t) {
 
 // Chrome app windows can resize without changing the user's normal browser.
 // Leave niri in charge of tile sizes and respect manual resizing before replay.
-const compact = {width: 600, height: 610};
+const compact = {width: 600, height: Math.min(screen.availHeight, 535)};
+const expanded = {width: Math.min(screen.availWidth, 1140), height: Math.min(screen.availHeight, 820)};
+let autoExpanded = false;
 async function setupWindow() {
   if (!matchMedia('(display-mode: standalone)').matches) return;
   if (await api('workspace')) {
     $('parkOption').hidden = false;
   } else if (appLaunch && !capture && !current && outerWidth > compact.width) {
-    window.resizeTo(compact.width, Math.min(screen.availHeight, compact.height));
+    window.resizeTo(compact.width, compact.height);
   }
 }
 
-function expandForReplay() {
-  if (appLaunch && $('parkOption').hidden && outerWidth === compact.width &&
-      outerHeight === compact.height && screen.availWidth >= 960) {
-    window.resizeTo(Math.min(screen.availWidth, 1140), Math.min(screen.availHeight, 820));
+function fitWindow(replay) {
+  if (!appLaunch || !$('parkOption').hidden || screen.availWidth < 960) return;
+  if (replay && outerWidth === compact.width && outerHeight === compact.height) {
+    window.resizeTo(expanded.width, expanded.height);
+    autoExpanded = true;
+  } else if (!replay && autoExpanded) {
+    if (outerWidth === expanded.width && outerHeight === expanded.height) {
+      window.resizeTo(compact.width, compact.height);
+    }
+    autoExpanded = false;
   }
 }
 
@@ -205,6 +213,7 @@ async function libraryView(id) {
     library.title = take ? title(take) : 'Saved recordings';
     library.value = take?.id || '';
     if (!take) {
+      fitWindow(false);
       $('status').textContent = 'Ready';
       $('prepare').textContent = 'Choose what to share, then allow your microphone.';
       return;
@@ -216,15 +225,15 @@ async function libraryView(id) {
     if (!take.ready) {
       $('status').textContent = take.active ? 'In use' : 'Interrupted';
       $('unfinished').hidden = false;
-      $('unfinishedTitle').textContent = take.active ? 'Recording in another tab' : 'Recording interrupted';
+      $('unfinishedTitle').textContent = take.active ? 'Recording in another window' : 'Recording interrupted';
       $('unfinishedHelp').textContent = take.active
-        ? 'Stop and save there, then reload here. If the tab crashed, restart the local server after all recordings stop.'
+        ? 'Stop and save there, then reload here. If the window crashed, restart the local server after all recordings stop.'
         : 'Try recovering saved chunks, or move this recording to Trash.';
       $('recover').hidden = take.active;
       $('hint').textContent = take.active ? 'Recording protected' : 'The last few seconds may be missing.';
       return;
     }
-    expandForReplay();
+    fitWindow(true);
     $('status').textContent = 'Replay';
     video.muted = false;
     video.controls = true;
@@ -507,7 +516,7 @@ async function processMedia(action) {
       $('hint').textContent = 'Saved in ' + saved.latest + '/. Find all exports in the recording folder.';
     } else if (failure) {
       error(failure.status === 409 ? 'Another job is running. Wait for it to finish, then reload.' :
-        failure.status === 412 ? 'Another tab saved changes. Review the updated result before trying again.' :
+        failure.status === 412 ? 'Another window saved changes. Review the updated result before trying again.' :
         exporting ? 'Export failed. Check FFmpeg, models and free space, then retry export.' :
         'Transcription failed or returned no usable speech. Check FFmpeg and free space, or try another model.');
     }

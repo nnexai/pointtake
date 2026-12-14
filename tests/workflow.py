@@ -14,6 +14,8 @@ import numpy as np
 from PIL import Image
 from playwright.sync_api import sync_playwright
 
+from library import open_latest
+
 
 @contextmanager
 def server(home):
@@ -258,6 +260,7 @@ def run(root, count):
     ]
     home = root / "library"
     os.environ.pop("WAYLAND_DISPLAY", None)
+    os.environ.pop("NIRI_SOCKET", None)
     shortcut = os.environ.get("POINTTAKE_TEST_MARK") == "1"
     if shortcut:
         # Never reach the desktop notification service or a live compositor.
@@ -332,7 +335,7 @@ def run(root, count):
                 ui.evaluate("ms => api(current.id + '/mark', JSON.stringify({ms}))",
                             count * 5000 + 3000)
             ui.click("#stop")
-            ui.wait_for_selector("#folder:visible")
+            ui.wait_for_selector("#newTake:enabled")
             if shortcut:
                 ui.wait_for_selector("#export:visible")
                 assert ui.inner_text("#export") == "Resolve saved times"
@@ -341,7 +344,7 @@ def run(root, count):
             print("record and stop passed", flush=True)
         with server(home) as url:
             ui.goto(url)
-            ui.wait_for_selector("#folder:visible")
+            open_latest(ui)
             wait_for(ui, 'document.querySelector("video").readyState>=2')
             if shortcut:
                 ui.click("#export")

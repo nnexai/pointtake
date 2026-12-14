@@ -49,6 +49,22 @@ class TimelineTests(unittest.TestCase):
                 app.byte_range("bytes=" + spec, 10)
 
 
+class LauncherTests(unittest.TestCase):
+    def test_dedicated_window_on_both_desktops(self):
+        url = "http://127.0.0.1:1234/#sample"
+        with patch.object(app.subprocess, "Popen") as start, patch.object(app.sys, "argv", ["pointtake"]):
+            with patch.object(app.sys, "platform", "darwin"):
+                app.launch(url)
+            self.assertEqual(start.call_args.args[0], ["open", "-na", "Google Chrome", "--args", "--app=" + url])
+            with patch.object(app.sys, "platform", "linux"), patch.object(app.shutil, "which", return_value="chrome"):
+                app.launch(url)
+            self.assertEqual(start.call_args.args[0], ["chrome", "--app=" + url])
+            with patch.object(app.sys, "argv", ["pointtake", "--no-browser"]), patch("builtins.print") as show:
+                app.launch(url)
+                show.assert_called_once_with(url, flush=True)
+            self.assertEqual(start.call_count, 2)
+
+
 class LocalServerTests(unittest.TestCase):
     def setUp(self):
         temp = TemporaryDirectory()
@@ -82,6 +98,19 @@ class LocalServerTests(unittest.TestCase):
         self.request("/takes", code=403)
         self.request("/test/../info.json", code=404)
         self.assertFalse(list(self.root.iterdir()))
+
+    def test_store_only_known_surface_kinds_and_keep_ownership(self):
+        self.request("/test/new", "unexpected title", 400)
+        self.assertFalse(list(self.root.iterdir()))
+        for surface in ("window", "monitor", "browser"):
+            take = json.loads(self.request("/test/new", surface))
+            info = app.load(self.root / take["id"])
+            self.assertEqual(info["surface"], surface)
+            self.assertEqual(set(info), {"created", "marks", "surface"})
+            path = "/test/" + take["id"] + "/release"
+            self.request(path, "", 409)
+            self.request(path, take["owner"])
+        self.assertIn(b"getDisplayMedia", self.request("/capture.js"))
 
     def test_move_requires_current_recording_owner(self):
         take = json.loads(self.request("/test/new", b"record"))

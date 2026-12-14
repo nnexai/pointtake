@@ -281,7 +281,7 @@ class Handler(BaseHTTPRequestHandler):
         if self.headers.get("Host") != self.server.host or (
                 post and self.headers.get("Origin") != "http://" + self.server.host):
             return self.reply({}, 403)
-        if not post and self.path in ("/", "/style.css", "/app.js", "/icon.svg"):
+        if not post and self.path in ("/", "/style.css", "/app.js", "/capture.js", "/icon.svg"):
             return self.serve_file(WEB / (self.path[1:] or "index.html"))
         if not self.path.startswith(self.server.prefix):
             return self.reply({}, 403)
@@ -316,12 +316,18 @@ class Handler(BaseHTTPRequestHandler):
             if len(body) != size:
                 raise ValueError
             if path == "new":
+                info = {"created": int(time.time() * 1000), "marks": []}
+                # Keep only the surface kind. Never store a tab URL or window title.
+                if body not in (b"", b"record"):
+                    if body not in (b"browser", b"window", b"monitor"):
+                        raise ValueError
+                    info["surface"] = body.decode()
                 folder = ROOT / uuid.uuid4().hex
                 folder.mkdir(mode=0o700)
                 # Older clients finish with an empty body.
-                owner = secrets.token_urlsafe(24) if body == b"record" else ""
+                owner = secrets.token_urlsafe(24) if body else ""
+                save(folder, info)
                 ACTIVE[folder] = owner
-                save(folder, {"created": int(time.time() * 1000), "marks": []})
                 return self.reply(dict(describe(folder), owner=owner))
             match = re.fullmatch(f"({ID})/aside", path)
             if match:
@@ -393,15 +399,19 @@ class Handler(BaseHTTPRequestHandler):
 def launch(url):
     if "--no-browser" in sys.argv:
         print(url, flush=True)
-    elif sys.platform == "darwin":
-        subprocess.Popen(["open", "-a", "Google Chrome", url])
+        return
+    if sys.platform == "darwin":
+        # Launch Services only forwards --args to a new instance. Chrome hands
+        # the app window off to the existing profile, keeping its tabs shareable.
+        command = ["open", "-na", "Google Chrome", "--args"]
     else:
         chrome = shutil.which("google-chrome") or shutil.which("chromium")
-        if chrome:
-            subprocess.Popen([chrome, "--app=" + url], stdout=subprocess.DEVNULL,
-                             stderr=subprocess.DEVNULL)
-        else:
+        if not chrome:
             webbrowser.open(url)
+            return
+        command = [chrome]
+    subprocess.Popen([*command, "--app=" + url], stdout=subprocess.DEVNULL,
+                     stderr=subprocess.DEVNULL)
 
 
 def main():

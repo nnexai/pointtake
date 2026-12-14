@@ -9,15 +9,12 @@ from tempfile import TemporaryDirectory
 
 from playwright.sync_api import expect, sync_playwright
 
-from library import server
+from library import copy_app, files, open_latest, server
 
 
 def check(root, page):
-    source = Path(__file__).resolve().parents[1]
     installed = Path.home() / ".local/opt/pointtake"
-    for name in ("pointtake.py", "pointer.py", "media.py", "workspace.py", "controls.py"):
-        shutil.copy(source / name, root)
-    shutil.copytree(source / "web", root / "web")
+    copy_app(root)
     for name in ("ffmpeg", "ffprobe"):
         (root / name).symlink_to(shutil.which(name))
     for name in ("whisper-cli", "ggml-small.bin", "ggml-large-v3-turbo-q5_0.bin"):
@@ -53,6 +50,7 @@ def check(root, page):
 
     with server(root) as url:
         page.goto(url)
+        open_latest(page)
         expect(page.locator("#transcribe")).to_have_text("Transcribe")
         perform("transcribe", "small")
         expect(page.locator("#saved")).to_contain_text("Whisper small")
@@ -70,6 +68,7 @@ def check(root, page):
 
     with server(root) as url:
         page.goto(url)
+        open_latest(page)
         page.wait_for_selector("#speech button")
         expect(page.locator("#transcribe")).to_have_text("Retranscribe")
         page.evaluate(r"""Object.defineProperty(navigator, 'clipboard', {value: {
@@ -84,6 +83,7 @@ def check(root, page):
             assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
         other = page.context.new_page()
         other.goto(url)
+        open_latest(other)
         other.wait_for_selector("#transcribe:enabled")
         perform("transcribe", "parakeet")
         expect(page.locator("#saved")).to_contain_text("Parakeet v3")
@@ -122,8 +122,10 @@ def check(root, page):
         assert page.locator("#speech button").count()
     with server(root) as url:
         page.goto(url)
+        open_latest(page)
         expect(page.locator("#saved")).to_contain_text("Fallback saved · Whisper small")
         expect(page.locator("#openExport")).to_contain_text("export-2")
+        files(page)
         page.click("#remove")
         page.click("#move")
         page.click("#undo")

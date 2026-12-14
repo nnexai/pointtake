@@ -4,6 +4,7 @@ cd "$(dirname "$0")"
 os=$(uname -s)
 if [ "$os" = Darwin ]; then
     export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
+    command -v swiftc >/dev/null || { echo "Install Xcode Command Line Tools first." >&2; exit 1; }
 fi
 app="$HOME/.local/opt/pointtake"
 bin="$HOME/.local/bin"
@@ -27,10 +28,15 @@ if digest.hexdigest() != sys.argv[2]:
 PY
 }
 
-if [ "$os" = Darwin ] && command -v whisper-cli >/dev/null; then
-    ln -sf "$(command -v whisper-cli)" "$app/whisper-cli"
+if [ "$os" = Darwin ]; then
+    swiftc -O controls.swift -o "$tmp/pointtake-mark"
+fi
+if [ "$os" = Darwin ] && cli=$(command -v whisper-cli); then
+    if [ "$cli" != "$app/whisper-cli" ]; then
+        ln -sf "$cli" "$app/whisper-cli"
+    fi
 elif [ ! -x "$app/whisper-cli" ]; then
-    command -v cmake >/dev/null || { echo "Install whisper.cpp or CMake first." >&2; exit 1; }
+    command -v cmake >/dev/null || { echo "Install CMake to build whisper.cpp." >&2; exit 1; }
     curl -fsSL --retry 3 https://codeload.github.com/ggml-org/whisper.cpp/tar.gz/refs/tags/v1.9.6 -o "$tmp/src.tgz"
     verify "$tmp/src.tgz" 7ab15dc88022d2425ad94dcffd8abbf1b6d7018089b4e48d6b40780738e0b445
     tar -xf "$tmp/src.tgz" -C "$tmp"
@@ -65,7 +71,6 @@ exec python3 "$HOME/.local/opt/pointtake/pointtake.py" "$@"
 LAUNCH
 chmod 755 "$bin/pointtake"
 if [ "$os" = Darwin ]; then
-    swiftc -O controls.swift -o "$tmp/pointtake-mark"
     install -m 755 "$tmp/pointtake-mark" "$app/"
     mkdir -p "$HOME/Applications"
     osacompile -o "$HOME/Applications/Pointtake.app" -e 'do shell script "\"$HOME/.local/bin/pointtake\" </dev/null >/dev/null 2>&1 &"'

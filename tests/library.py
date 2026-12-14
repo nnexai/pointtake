@@ -15,6 +15,8 @@ from playwright.sync_api import expect, sync_playwright
 def server(root):
     env = dict(os.environ, POINTTAKE_HOME=str(root / "library"),
                PATH=str(root))
+    env.pop("WAYLAND_DISPLAY", None)
+    env.pop("NIRI_SOCKET", None)
     with subprocess.Popen([sys.executable, root / "pointtake.py", "--no-browser"],
                           env=env, stdout=subprocess.PIPE, text=True) as process:
         try:
@@ -23,11 +25,28 @@ def server(root):
             process.terminate()
 
 
-def check(root, page):
+def copy_app(root):
     source = Path(__file__).resolve().parents[1]
     for name in ("pointtake.py", "pointer.py", "media.py", "workspace.py", "controls.py"):
         shutil.copy(source / name, root)
     shutil.copytree(source / "web", root / "web")
+
+
+def open_latest(page):
+    # Opening Pointtake never exposes a recording until the user chooses one.
+    page.wait_for_selector("#library:enabled")
+    assert page.is_visible("#welcome") and page.is_hidden("#video")
+    page.select_option("#library", index=1)
+    page.wait_for_selector("#newTake:enabled")
+
+
+def files(page):
+    if not page.locator("#files").evaluate("el => el.open"):
+        page.click("#files summary")
+
+
+def check(root, page):
+    copy_app(root)
     opener = root / ("open" if sys.platform == "darwin" else "xdg-open")
     opener.write_text('#!/bin/sh\necho "${1##*/}" >> "$POINTTAKE_HOME/opened"\n')
     opener.chmod(0o700)
@@ -47,9 +66,11 @@ def check(root, page):
         subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=s=320x180",
                         "-t", "1", "-c:v", "libvpx", take / "take.webm"], check=True)
         page.reload()
+        open_latest(page)
         # A saved time must remain placeable after a library move.
         expect(page.locator("#marks button").first).to_contain_text("Place")
         expect(page.locator("#export")).to_have_text("Resolve saved times")
+        files(page)
         page.click("#remove")
         page.click("#move")
         page.click("#undo")
@@ -69,17 +90,20 @@ def check(root, page):
         assert mark["ms"] == 250 and abs(mark["x"] - .5) < .01 and abs(mark["y"] - .5) < .01
         page.click("#marks button")
         page.wait_for_selector(".pin")
+        files(page)
         page.click("#original")
-        page.wait_for_selector("#record:enabled")
+        page.wait_for_selector("#newTake:enabled")
         (take / "export").mkdir()
         (take / "export/timeline.json").write_text('{"segments":[]}')
-        page.wait_for_selector("#record:enabled")
+        page.wait_for_selector("#newTake:enabled")
         page.reload()
+        open_latest(page)
         page.wait_for_selector("#transcript:visible")
+        files(page)
         page.click("#original")
         page.click("#openExport")
         page.click("#folder")
-        page.wait_for_selector("#record:enabled")
+        page.wait_for_selector("#newTake:enabled")
         assert (home / "opened").read_text().splitlines() == [
             "take.webm", "take.webm", "export", take.name]
         assert page.text_content("#location") == str(take / "take.webm")
@@ -90,15 +114,18 @@ def check(root, page):
         page.click("#copyPath")
         expect(page.locator("#copyPath")).to_have_text("Copied")
         assert page.evaluate("window.copiedPath") == str(take / "take.webm")
+        files(page)
         page.click("#remove")
         page.click("#cancel")
         assert take.exists()
+        files(page)
         page.click("#remove")
         page.click("#move")
         page.wait_for_selector("#welcome:visible")
         assert page.is_hidden("#files") and page.is_hidden("#transcript")
         page.click("#undo")
         page.wait_for_selector("#transcript:visible")
+        files(page)
         page.click("#remove")
         page.click("#move")
         page.wait_for_selector("#welcome:visible")
@@ -110,6 +137,7 @@ def check(root, page):
         page.wait_for_selector("#transcript:visible")
         assert take.exists()
         opener.write_text("#!/bin/sh\nexit 1\n")
+        files(page)
         page.click("#original")
         page.wait_for_selector("#error:visible")
         assert "take.webm" in page.text_content("#error")
@@ -119,20 +147,25 @@ def check(root, page):
         other.wait_for_selector("#record:enabled")
         other.evaluate("api('new', 'record').then(t => { window.pendingTake = t; })")
         page.reload()
+        open_latest(page)
         page.wait_for_selector("#unfinished:visible")
         assert page.is_hidden("#remove") and page.is_hidden("#recover")
         assert page.evaluate("api(current.id + '/trash', '').catch(e => e.status)") == 409
         other.evaluate("api(pendingTake.id + '/release', pendingTake.owner)")
         other.close()
         page.reload()
+        open_latest(page)
         page.wait_for_selector("#recover:visible")
+        files(page)
         page.click("#remove")
         page.click("#move")
+        open_latest(page)
         page.wait_for_selector("#transcript:visible")
         interrupted = home / ("2" * 32)
         interrupted.mkdir()
         (interrupted / "info.json").write_text('{"created": 1700000000001, "marks":[]}')
         page.reload()
+        open_latest(page)
         page.wait_for_selector("#recover:visible")
         assert page.is_hidden("#original")
         page.select_option("#library", take.name)

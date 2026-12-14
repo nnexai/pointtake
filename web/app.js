@@ -3,6 +3,9 @@
 const $ = id => document.getElementById(id);
 const video = $('video');
 const library = $('library');
+const sourceButtons = document.querySelectorAll('#sources button');
+const surfaceNames = {browser: 'Web page', window: 'App window', monitor: 'Entire screen'};
+const appLaunch = Boolean(location.hash) && matchMedia('(display-mode: standalone)').matches;
 if (location.hash) {
   sessionStorage.token = location.hash.slice(1);
   history.replaceState(null, '', '/');
@@ -23,7 +26,9 @@ function error(text = '') {
 
 function lock(value) {
   busy = value;
-  for (const id of ['record', 'library', 'recover', 'transcribe', 'export', 'engine', 'folder', 'original', 'openExport', 'trash', 'remove', 'undo', 'copyPath']) $(id).disabled = busy;
+  for (const button of sourceButtons) button.disabled = busy;
+  for (const id of ['newTake', 'park', 'recover', 'transcribe', 'export', 'engine', 'folder',
+    'original', 'openExport', 'trash', 'remove', 'undo', 'copyPath']) $(id).disabled = busy;
   library.disabled = busy || !takes.length;
 }
 
@@ -51,12 +56,16 @@ function row(parent, ms, label) {
   return button;
 }
 
+function countMarks(take) {
+  return take.marks.length + (take.marks.length === 1 ? ' mark' : ' marks');
+}
+
 function listMarks() {
   $('marks').replaceChildren();
   $('heading').textContent = 'Marks' + (current ? ' · ' + current.marks.length : '');
   if (!current?.marks.length) {
-    $('marks').textContent = current?.ready ? 'No marks in this recording.' :
-      'Click a target in the live preview to mark it for export.';
+    $('marks').textContent = capture ? 'Use Save time to flag a moment and place its mark in replay.' :
+      'No marks in this recording.';
     return;
   }
   current.marks.forEach((m, i) => {
@@ -67,10 +76,10 @@ function listMarks() {
 }
 
 // Object-fit contains the picture inside the video element, possibly with bars.
-function picture() {
-  const scale = Math.min(video.clientWidth / video.videoWidth, video.clientHeight / video.videoHeight);
-  const w = video.videoWidth * scale, h = video.videoHeight * scale;
-  return {w, h, left: (video.clientWidth - w) / 2, top: (video.clientHeight - h) / 2};
+function picture(player) {
+  const scale = Math.min(player.clientWidth / player.videoWidth, player.clientHeight / player.videoHeight);
+  const w = player.videoWidth * scale, h = player.videoHeight * scale;
+  return {w, h, left: (player.clientWidth - w) / 2, top: (player.clientHeight - h) / 2};
 }
 
 let lastPins;
@@ -80,7 +89,7 @@ function paint(ms) {
   current.marks.forEach((m, i) => {
     if (ms + 1 >= m.ms && ms < m.ms + 1800) active.push(i);
   });
-  const {w, h, left, top} = picture();
+  const {w, h, left, top} = picture(video);
   const key = [w, h, left, top, ...active].join('/');
   if (lastPins === key) return;
   lastPins = key;
@@ -120,30 +129,62 @@ video.onplay = () => { if (!capture) tick(); };
 video.onseeked = video.ontimeupdate = video.onresize = refresh;
 new ResizeObserver(refresh).observe(video);
 
+function showTake(take, live = false) {
+  current = take;
+  $('welcome').hidden = Boolean(take);
+  $('workspace').hidden = $('session').hidden = !take;
+  $('newTake').hidden = !take || live;
+  $('surface').textContent = surfaceNames[take?.surface] || '';
+  library.hidden = $('trash').hidden = live;
+  $('liveTools').hidden = $('togglePreview').hidden = $('meter').hidden = !live;
+  $('aside').hidden = !live || $('parkOption').hidden;
+  $('asideHelp').hidden = $('shortcut').hidden = true;
+  listMarks();
+}
+
 function reset(take) {
   cancelPlace();
-  current = take;
   saved = null;
   video.pause();
   video.srcObject = null;
   video.removeAttribute('src');
   video.load();
   video.hidden = true;
-  $('welcome').hidden = Boolean(take);
+  showTake(take);
+  $('files').open = false;
+  $('hint').textContent = '';
   $('overlay').replaceChildren();
   lastPins = undefined;
   $('clock').textContent = $('size').textContent = '';
   $('copyPath').textContent = 'Copy path';
   $('model').hidden = $('export').hidden = $('openExport').hidden = $('files').hidden = $('unfinished').hidden = true;
   $('recover').hidden = $('transcript').hidden = true;
-  listMarks();
 }
 
 function title(t) {
   const state = t.active ? 'Recording' : !t.ready ? 'Interrupted' : t.exported ? 'Exported' : t.transcribed ? 'Transcribed' : '';
   const date = new Date(t.created).toLocaleString(undefined, {dateStyle: 'medium', timeStyle: 'medium'});
-  return [date, t.marks.length + (t.marks.length === 1 ? ' mark' : ' marks'),
+  return [date, surfaceNames[t.surface], countMarks(t),
     (t.size / 1e6).toFixed(2) + ' MB', state, t.id.slice(0, 6)].filter(Boolean).join(' · ');
+}
+
+// Chrome app windows can resize without changing the user's normal browser.
+// Leave niri in charge of tile sizes and respect manual resizing before replay.
+const compact = {width: 600, height: 610};
+async function setupWindow() {
+  if (!matchMedia('(display-mode: standalone)').matches) return;
+  if (await api('workspace')) {
+    $('parkOption').hidden = false;
+  } else if (appLaunch && !capture && !current && outerWidth > compact.width) {
+    window.resizeTo(compact.width, Math.min(screen.availHeight, compact.height));
+  }
+}
+
+function expandForReplay() {
+  if (appLaunch && $('parkOption').hidden && outerWidth === compact.width &&
+      outerHeight === compact.height && screen.availWidth >= 960) {
+    window.resizeTo(Math.min(screen.availWidth, 1140), Math.min(screen.availHeight, 820));
+  }
 }
 
 async function libraryView(id) {
@@ -153,15 +194,16 @@ async function libraryView(id) {
     library.replaceChildren(new Option('Saved recordings · ' + takes.length, ''));
     library.firstChild.disabled = true;
     for (const t of takes) library.add(new Option(title(t), t.id));
-    const take = takes.find(t => t.id === id) || takes[0];
+    // Opening the app should never show the previous recording unprompted.
+    const take = takes.find(t => t.id === id);
     reset(take);
     library.title = take ? title(take) : 'Saved recordings';
+    library.value = take?.id || '';
     if (!take) {
       $('status').textContent = 'Ready';
-      $('hint').textContent = 'Share only the window or tab you want to record.';
+      $('prepare').textContent = 'Choose what to share, then allow your microphone.';
       return;
     }
-    library.value = take.id;
     $('files').hidden = take.active;
     $('location').textContent = take.location + (take.ready ? '/take.webm' : '');
     $('original').hidden = !take.ready;
@@ -177,6 +219,7 @@ async function libraryView(id) {
       $('hint').textContent = take.active ? 'Recording protected' : 'The last few seconds may be missing.';
       return;
     }
+    expandForReplay();
     $('status').textContent = 'Replay';
     video.muted = false;
     video.controls = true;
@@ -191,130 +234,6 @@ async function libraryView(id) {
   } catch {
     error('Cannot load the local library. Relaunch Pointtake.');
   } finally { lock(false); }
-}
-
-function enqueue(c, action, data) {
-  c.pending = c.pending.then(async () => {
-    if (!c.failed) await api(c.take.id + '/' + action, data);
-  }).catch(() => {
-    c.failed = true;
-    stop(c);
-  });
-}
-
-function addMark(c, ms, x, y, token) {
-  const mark = {ms: Math.round(ms), x, y};
-  c.take.marks.push(mark);
-  enqueue(c, 'mark', JSON.stringify({...mark, token}));
-  listMarks();
-}
-
-const shortcut = document.createElement('p');
-shortcut.hidden = true;
-$('marks').before(shortcut);
-async function showBinding() {
-  try {
-    const keys = await api('binding');
-    shortcut.hidden = !keys;
-    shortcut.textContent = 'Optional shortcut · ' + keys;
-    return Boolean(keys);
-  } catch {
-    shortcut.hidden = false;
-    shortcut.textContent = 'Shortcut unavailable. Restart the Pointtake server after updates.';
-    return false;
-  }
-}
-window.addEventListener('focus', showBinding);
-showBinding();
-
-function markHint(c) {
-  const advice = c.panel === false ? 'Floating Mark unavailable. Check your desktop setup.' :
-    c.panel && c.mode === 'screen' ? 'Click Mark on the shared display, then click your target. Wait for Mark saved.' :
-    c.panel ? 'Click Mark over the shared app. If asked, drag around ' +
-      (c.tab ? 'the page without browser controls' : 'the entire shared picture') +
-      ' so marks land accurately. Check the border, then click your target. Wait for Mark saved.' :
-      'Starting floating Mark…';
-  $('hint').textContent = advice + (c.monitor ? ' Display capture includes feedback.' : '') +
-    (c.panel && !c.monitor && c.resized ? ' If the border is wrong, choose Redraw area.' : '') + ' Or click the preview.';
-}
-
-async function listen(c, idle) {
-  const track = c.screen.getVideoTracks()[0];
-  const scope = track.getSettings().displaySurface;
-  c.tab = scope === 'browser';
-  c.monitor = scope === 'monitor';
-  const locate = ['window', 'monitor'].includes(scope) && await idle;
-  if (!await showBinding() || c.stopping) return;
-  const controller = c.pointer = new AbortController();
-  const width = video.videoWidth, height = video.videoHeight;
-  let size = [width, height];
-  let bounds = Promise.resolve();
-  const updateBounds = () => {
-    bounds = bounds.then(() => {
-      if (!c.stopping) return api(c.take.id + '/bounds', JSON.stringify(size));
-    }).catch(() => {});
-  };
-  const resized = () => {
-    if (video.videoWidth && video.videoHeight &&
-        (video.videoWidth !== size[0] || video.videoHeight !== size[1])) {
-      size = [video.videoWidth, video.videoHeight];
-      if (c.panel) updateBounds();
-      c.resized = true;
-      if (c.mode) markHint(c);
-    }
-  };
-  video.addEventListener('resize', resized);
-  try {
-    const response = await fetch(base + c.take.id + '/points', {
-      method: 'POST', body: JSON.stringify({frame: [width, height], locate, tab: c.tab, monitor: c.monitor}),
-      signal: controller.signal
-    });
-    if (!response.ok) return;
-    const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
-    let buffer = '';
-    while (true) {
-      const {value, done} = await reader.read();
-      if (done || controller.signal.aborted) break;
-      const lines = (buffer + value).split('\n');
-      buffer = lines.pop();
-      for (const line of lines) {
-        const {ready, at, x, y, token, panel, aligned, stop: stopRequested} = JSON.parse(line);
-        if (stopRequested) return stop(c);
-        if (panel !== undefined) {
-          c.panel = panel;
-          if (panel && c.resized) updateBounds();
-          if (panel) syncPanelTheme();
-          markHint(c);
-          continue;
-        }
-        if (ready) {
-          c.mode = ready;
-          markHint(c);
-          continue;
-        }
-        const ms = at - c.epoch;
-        if (track.readyState !== 'live' || c.stopping) continue;
-        if (track.muted || ms < 0 || Math.abs(ms - (performance.now() - c.start)) > 1500) {
-          error(track.muted ? 'Mark not saved. The shared picture is paused.' :
-            'Mark not saved. The click arrived too late. Try again.');
-          continue;
-        }
-        resized();
-        const stale = aligned ? aligned[0] !== size[0] || aligned[1] !== size[1] : c.resized;
-        if (stale || x === undefined) addMark(c, ms, undefined, undefined, token);
-        else if (x >= 0 && x < 1 && y >= 0 && y < 1) addMark(c, ms, x, y, token);
-      }
-    }
-  } catch {
-    // The desktop control is optional. Losing it must never interrupt the recording.
-  } finally {
-    controller.abort();
-    c.mode = null;
-    video.removeEventListener('resize', resized);
-    if (capture === c && !c.stopping) {
-      $('hint').textContent = 'Desktop marking disconnected. Check for another recording or restart the server after saving. Click the preview.';
-    }
-  }
 }
 
 const engineName = {small: 'Whisper small', turbo: 'Whisper Turbo', parakeet: 'Parakeet v3'};
@@ -437,7 +356,7 @@ function place(index) {
 window.addEventListener('keydown', e => { if (e.key === 'Escape') cancelPlace(); });
 video.onclick = async event => {
   const c = capture;
-  const {w, h, left, top} = picture();
+  const {w, h, left, top} = picture(event.currentTarget);
   const x = (event.offsetX - left) / w, y = (event.offsetY - top) / h;
   if (!(x >= 0 && x <= 1 && y >= 0 && y <= 1)) return;
   if (c?.recorder?.state === 'recording') {
@@ -452,135 +371,11 @@ video.onclick = async event => {
   }
 };
 
-async function offerMove(c) {
-  if (!matchMedia('(display-mode: standalone)').matches ||
-      !await api('workspace').catch(() => false) || c.stopping) return;
-  const button = $('aside'), help = $('asideHelp');
-  button.hidden = help.hidden = false;
-  button.disabled = false;
-  help.textContent = 'Return via niri overview → Pointtake → Stop & save.';
-  button.onclick = async () => {
-    if (c.stopping) return;
-    button.disabled = true;
-    const title = document.title;
-    const marker = crypto.randomUUID().replaceAll('-', '');
-    document.title = 'Pointtake ' + marker;
-    try {
-      const message = await api(c.take.id + '/aside', c.take.owner + '/' + marker);
-      if (!c.stopping) {
-        help.textContent = message || 'Recorder moved. Stop & save here when done.';
-        button.hidden = !message;
-      }
-    } catch {
-      if (!c.stopping) help.textContent = 'Move unavailable. Keep recording here.';
-    } finally {
-      document.title = title;
-      button.disabled = false;
-    }
-  };
-}
-
-function release(c) {
-  $('aside').hidden = $('asideHelp').hidden = true;
-  $('aside').onclick = null;
-  c.pointer?.abort();
-  for (const stream of [c.screen, c.mic]) stream?.getTracks().forEach(t => t.stop());
-  c.context?.close();
-  $('stage').classList.remove('live');
-  $('meter').hidden = $('stop').hidden = true;
-  $('record').hidden = false;
-}
-
-function stop(c) {
-  if (c !== capture || c.stopping) return;
-  c.stopping = true;
-  $('status').textContent = 'Saving…';
-  if (c.recorder?.state === 'recording') c.recorder.stop();
-  release(c);
-}
-
-async function finish(c) {
-  stop(c);
-  await c.pending;
-  try {
-    await api(c.take.id + (c.failed ? '/release' : '/finish'), c.take.owner);
-    if (c.failed) throw new Error();
-  } catch {
-    error('Save interrupted. Check free space and try recovering the saved chunks.');
-  }
-  capture = null;
-  await libraryView(c.take.id);
-}
-
-async function record() {
-  lock(true);
+$('newTake').onclick = async () => {
   error();
-  $('notice').hidden = true;
-  cancelPlace();
-  video.pause();
-  const c = capture = {pending: Promise.resolve()};
-  const previous = current?.id;
-  try {
-    $('status').textContent = 'Choose a window or tab…';
-    const idle = api('shortcut').catch(() => false);
-    c.screen = await navigator.mediaDevices.getDisplayMedia({
-      video: {frameRate: {ideal: 15, max: 15}, width: {max: 1920}, height: {max: 1080}},
-      audio: false, selfBrowserSurface: 'exclude', surfaceSwitching: 'exclude'
-    });
-    const [screen] = c.screen.getVideoTracks();
-    screen.onended = () => stop(c);
-    c.mic = await navigator.mediaDevices.getUserMedia({audio: {
-      channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true
-    }});
-    const [mic] = c.mic.getAudioTracks();
-    mic.onended = () => stop(c);
-    if (c.stopping) throw new Error();
-    c.context = new AudioContext();
-    c.analyser = c.context.createAnalyser();
-    c.samples = new Float32Array(c.analyser.fftSize);
-    c.context.createMediaStreamSource(c.mic).connect(c.analyser);
-    reset(null);
-    $('welcome').hidden = true;
-    video.muted = true;
-    video.controls = false;
-    video.hidden = false;
-    video.srcObject = c.screen;
-    await video.play();
-    const mimeType = ['vp9', 'vp8'].map(v => 'video/webm;codecs=' + v + ',opus')
-      .find(type => MediaRecorder.isTypeSupported(type));
-    if (!mimeType || c.stopping) throw new Error();
-    const recorder = c.recorder = new MediaRecorder(new MediaStream([screen, mic]), {
-      mimeType, videoBitsPerSecond: 1100000, audioBitsPerSecond: 48000
-    });
-    c.take = await api('new', 'record');
-    if (c.stopping) throw new Error();
-    current = c.take;
-    listMarks();
-    recorder.ondataavailable = e => { if (e.data.size) enqueue(c, 'chunk', e.data); };
-    recorder.onstop = () => finish(c);
-    recorder.onerror = () => { error('Capture ended unexpectedly. Check the saved recording.'); stop(c); };
-    c.epoch = Date.now();
-    c.start = performance.now();
-    recorder.start(1000);
-    tick();
-    $('stage').classList.add('live');
-    $('record').hidden = true;
-    $('stop').hidden = $('meter').hidden = false;
-    $('status').textContent = 'Recording · Mic';
-    offerMove(c);
-    $('hint').textContent = 'Click the picture to mark what you mean.';
-    listen(c, idle);
-  } catch {
-    release(c);
-    if (c.take) await api(c.take.id + '/release', c.take.owner).catch(() => {});
-    capture = null;
-    await libraryView(previous);
-    error('Recording did not start. Use Chrome, choose a source and allow microphone access.');
-  }
-}
-
-$('record').onclick = record;
-$('stop').onclick = () => stop(capture);
+  await libraryView();
+  $('record').focus();
+};
 library.onchange = () => { error(); libraryView(library.value); };
 for (const [id, action] of [['folder', 'folder'], ['original', 'original'], ['openExport', 'open-export']]) {
   $(id).onclick = async () => {
@@ -722,9 +517,6 @@ async function processMedia(action) {
 }
 $('transcribe').onclick = () => processMedia('transcribe');
 $('export').onclick = () => processMedia('export');
-window.onbeforeunload = e => { if (capture) e.preventDefault(); };
-window.addEventListener('pagehide', () => { if (capture) stop(capture); });
-libraryView();
 
 // On Linux the portal can change independently of Chrome's media query.
 const darkMode = matchMedia('(prefers-color-scheme: dark)');
@@ -743,4 +535,3 @@ async function syncTheme() {
   syncPanelTheme();
   setTimeout(syncTheme, 5000);
 }
-syncTheme();

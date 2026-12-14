@@ -7,6 +7,7 @@
   <link rel="icon" href="/icon.svg">
   <link rel="stylesheet" href="/style.css">
   <script defer src="/app.js"></script>
+  <script defer src="/capture.js"></script>
 </head>
 <body>
   <header>
@@ -15,24 +16,53 @@
     <button id="trash">
       <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 6h18M9 6V3h6v3m-9 0 1 15h10l1-15M10 10v7m4-7v7"/></svg>Trash
     </button>
-    <button id="record" class="primary" disabled>Record</button>
-    <button id="stop" hidden>Stop &amp; save</button>
+    <button id="newTake" class="primary" hidden>New recording</button>
+    <div id="liveTools" hidden>
+      <button id="float" hidden>Float controls</button>
+      <button id="saveTime" title="Place this mark later in replay">Save time</button>
+      <button id="stop" class="stop">Stop &amp; save</button>
+    </div>
   </header>
   <main>
-    <div class="bar">
-      <strong id="status" role="status">Ready</strong>
-      <meter id="meter" aria-label="Microphone level" min="0" max="1" hidden></meter>
-      <span id="clock"></span>
-      <span id="size"></span>
-      <button id="aside" hidden>Move recorder aside</button>
-      <span id="asideHelp" role="status" hidden></span>
-    </div>
     <p id="error" role="alert" hidden></p>
     <div id="notice" hidden>
       <span role="status" id="message"></span>
       <button id="undo">Undo</button>
     </div>
-    <div class="layout">
+    <section id="welcome" aria-labelledby="recordTitle">
+      <h2 id="recordTitle">Record a walkthrough</h2>
+      <p id="prepare" role="status">Choose what to share, then allow your microphone.</p>
+      <div id="sources">
+        <button id="record" data-surface="browser" disabled>
+          <svg aria-hidden="true" viewBox="0 0 24 24"><rect x="2" y="3" width="20" height="18" rx="3"/><path d="M2 9h20M6 6h.01M9 6h.01M6 13h12M6 17h7"/></svg>
+          <span>Web page<small>One Chrome tab, without the browser toolbar.</small></span>
+        </button>
+        <button data-surface="window" disabled>
+          <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M6 16H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2v3"/><rect x="6" y="8" width="16" height="13" rx="2"/><path d="M6 12h16"/></svg>
+          <span>App window<small>One window, with its title bar and controls.</small></span>
+        </button>
+        <button data-surface="monitor" disabled>
+          <svg aria-hidden="true" viewBox="0 0 24 24"><rect x="2" y="3" width="20" height="14" rx="2"/><path d="M12 17v4M8 21h8"/></svg>
+          <span>Entire screen<small>Switch between apps. Everything visible is recorded.</small></span>
+        </button>
+      </div>
+      <label id="parkOption" hidden><input type="checkbox" id="park" checked> Move Pointtake aside when the floating bar is ready</label>
+      <p id="privacy">
+        <svg aria-hidden="true" viewBox="0 0 24 24"><rect x="5" y="10" width="14" height="11" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3M12 14v3"/></svg>
+        Saved on this device · Microphone audio only
+      </p>
+    </section>
+    <div id="session" class="bar" hidden>
+      <strong id="status" role="status">Ready</strong>
+      <span id="surface"></span>
+      <meter id="meter" aria-label="Microphone level" min="0" max="1" hidden></meter>
+      <span id="clock"></span>
+      <span id="size"></span>
+      <button id="togglePreview" hidden>Hide preview</button>
+      <button id="aside" hidden>Move recorder aside</button>
+      <span id="asideHelp" role="status" hidden></span>
+    </div>
+    <div id="workspace" class="layout" hidden>
       <section>
         <div id="model" class="bar" hidden>
           <label>Model <select id="engine"></select></label>
@@ -41,11 +71,9 @@
           <button id="viewText" hidden>View text</button>
         </div>
         <div id="stage">
-          <div id="welcome">
-            <img src="/icon.svg" width="66" height="66" alt="">
-            <h2>Show what you mean</h2>
-            <p>Choose <b>Record</b>, share a window or tab and allow your microphone. Use floating <b>Mark</b> on macOS or niri, or click the preview as you speak.</p>
-            <small>Saved on this device · Capture is off</small>
+          <div id="shield" hidden>
+            <h2>Preview hidden</h2>
+            <p id="shieldHint"></p>
           </div>
           <div id="unfinished" hidden>
             <h2 id="unfinishedTitle"></h2>
@@ -60,9 +88,10 @@
           <button id="openExport" hidden>
             <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M20 13v5a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h5m3 0h6v6m0-6-10 10"/></svg><span id="exportLabel">Open export folder</span>
           </button>
-          <button id="export" hidden>Export locally</button>
+          <button id="export" class="primary" hidden>Export locally</button>
         </div>
-        <div id="files" hidden>
+        <details id="files" hidden>
+          <summary>Recording files</summary>
           <div class="bar">
             <button id="original">
               <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M4 3h16v18H4zM10 8v8l6-4z"/></svg>Open take.webm
@@ -76,11 +105,12 @@
             <code id="location"></code>
             <button id="copyPath" aria-live="polite">Copy path</button>
           </div>
-        </div>
+        </details>
       </section>
       <aside>
         <h2 id="heading">Marks</h2>
         <div id="marks"></div>
+        <p id="shortcut" hidden></p>
         <div id="transcript" hidden>
           <div class="bar">
             <h2 tabindex="-1" id="textTitle">Transcript</h2>

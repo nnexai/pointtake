@@ -16,9 +16,9 @@ For Whisper large-v3-turbo Q5_0, run `python3 setup-turbo.py` after installing P
 
 ## Transcribe in replay
 
-Choose a **Model**, then **Transcribe** or **Retranscribe**. Reload the page after installing a model. Opening a recording with saved text selects its model when available. The picker applies to the next recognition run. The saved model beside it identifies the text you can read, seek and copy now. For example, selecting Turbo while reading a Whisper small transcript still exports the small result until you retranscribe.
+Choose a **Model**, then **Transcribe** or **Retranscribe**. Reopen the recording after installing a model. Opening a recording with saved text selects its model when available. The picker applies to the next recognition run. The saved model beside it identifies the text you can read, seek and copy now. For example, selecting Turbo while reading a Whisper small transcript still exports the small result until you retranscribe.
 
-Transcription needs audio and FFmpeg. It does not read mark positions or generate screenshots. One local recognition or export job runs at a time. Playback stays available. If another tab saves a result first, review the refreshed result before retrying. Keep the server running. After reopening a tab during a job, reload once it finishes.
+Transcription needs audio and FFmpeg. It does not read mark positions or generate screenshots. One local recognition or export job runs at a time. Playback stays available. If another window saves a result first, review the refreshed result before retrying. Keep the server running. If you reopen Pointtake during a job, select the recording again after it finishes.
 
 If an optional model fails to load, verify or decode, Pointtake tries Whisper small locally. Replay identifies the fallback. New transcript and timeline files record both `requested_engine` and `engine`. New timelines also identify the saved `transcript_version` used for export, with zero for text from a legacy export. An initial result with no speech is valid. Empty results cannot displace existing speech. On failure check free space, FFmpeg and the installed models, then retry. Each successful run saves a new numbered JSON file with millisecond intervals and text. Older copies stay in the recording folder.
 
@@ -87,4 +87,4 @@ TMPDIR="$samples" POINTTAKE_HOME="$samples/library" \
     "$samples" "$HOME/.local/opt/pointtake" "$turbo" "$engine"
 ```
 
-Each line gives sample, engine, audio seconds, recognition seconds, peak KiB and scores. The benchmark checks SHA-256 digests for the sample inputs and both Whisper models. Remove the temporary samples after testing. For the browser workflow, follow the README test instructions with `POINTTAKE_TEST_ENGINE=parakeet` or `POINTTAKE_TEST_ENGINE=turbo` to require that engine without fallback.
+Each line gives sample, engine, audio seconds, recognition seconds, peak KiB and scores. The benchmark checks SHA-256 digests for the sample inputs and both Whisper models. Remove the temporary samples after testing. For the browser workflow, follow the [test instructions](checks.md) with `POINTTAKE_TEST_ENGINE=parakeet` or `POINTTAKE_TEST_ENGINE=turbo` to require that engine without fallback.

@@ -1,0 +1,40 @@
+name: macOS build
+on: workflow_dispatch
+permissions:
+  contents: read
+
+jobs:
+  install:
+    runs-on: macos-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install dependencies
+        run: |
+          brew install python ffmpeg whisper.cpp
+          python3 -m venv "$RUNNER_TEMP/qa"
+          "$RUNNER_TEMP/qa/bin/python" -m pip install numpy playwright
+          echo "$RUNNER_TEMP/qa/bin" >> "$GITHUB_PATH"
+      - run: ./check.sh
+      - name: Check a clean install in a temporary home
+        run: |
+          export HOME="$RUNNER_TEMP/pointtake-home"
+          ./install.sh
+          app="$HOME/.local/opt/pointtake"
+          test -x "$app/pointtake-mark"
+          test -x "$HOME/.local/bin/pointtake"
+          test -x "$HOME/Applications/Pointtake.app/Contents/MacOS/applet"
+          test -L "$app/whisper-cli"
+          test "$app/whisper-cli" -ef "$(command -v whisper-cli)"
+          "$app/whisper-cli" --help
+          # Exercise both AppKit layouts and a resize, then disconnect.
+          for monitor in true false; do
+            printf '%s\n' "{\"frame\":[1280,720],\"monitor\":$monitor}" '{"frame":[960,600]}' |
+              "$app/pointtake-mark" | grep -qx ready
+          done
+      - name: Check the local library and recorder with generated inputs
+        run: |
+          python tests/library.py
+          python tests/capture.py

@@ -1,0 +1,11 @@
+#!/bin/sh
+# Fast checks, no live capture, downloads or installed speech models.
+set -eu
+cd "$(dirname "$0")"
+python3 -m unittest discover -s tests -v
+python3 -m compileall -q ./*.py tests
+for file in web/*.js; do node --check "$file"; done
+for file in ./*.sh; do sh -n "$file"; done
+if [ "$(uname -s)" = Darwin ]; then
+    swiftc -typecheck controls.swift
+fi

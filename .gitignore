@@ -8,6 +8,15 @@
 *.wav
 *.vtt
 *.srt
+stream.part
+info.json
+transcript-*.json
+timeline.json
+walkthrough.md
+mark-*.jpg
+overview.jpg
+pointer.sock
+server.lock
 
 # Local dependencies, configuration and build output
 .env

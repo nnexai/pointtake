@@ -100,9 +100,14 @@ def check_screen_marks(page, mini, errors):
     mini = float_controls(page, errors)
     expect(mini.locator("video")).to_be_hidden()
     expect(mini.locator(".bar")).to_contain_text("1 mark")
+    # Drive the actual theme poll. An inline override races the next poll
+    # and can disappear before the floating window has seen it.
+    theme = "dark"
+    page.route("**/theme", lambda route: route.fulfill(json=theme))
     for theme in ("dark", "light"):
-        page.evaluate("v => document.documentElement.style.colorScheme = v", theme)
+        expect(page.locator("html")).to_have_css("color-scheme", theme, timeout=12000)
         expect(mini.locator("html")).to_have_css("color-scheme", theme)
+    page.unroute("**/theme")
 
     # Click the white target (480, 90) with bars above/below, then left/right.
     for width, height in [(320, 400), (560, 230)]:
@@ -136,6 +141,7 @@ def check_native_preview(root, page):
     # pixels came from the selected source and mark the sample's white square.
     helper = """
 import base64, json, subprocess, time
+from pathlib import Path
 
 def receive(key):
     while True:
@@ -146,8 +152,12 @@ def receive(key):
 options = receive("frame")
 assert options["frame"] == [640, 360] and options["live"]
 print("ready", flush=True)
+deadline = time.monotonic() + 15
+while not Path(__file__).with_name("preview-hidden").exists():
+    if time.monotonic() > deadline:
+        raise TimeoutError("Preview was never hidden")
+    time.sleep(.02)
 for serial in (1, 2):
-    time.sleep(.2)
     print(json.dumps({"preview": serial}), flush=True)
     frame = receive("preview")
     assert frame["preview"] == serial
@@ -169,7 +179,9 @@ print("stop", flush=True)
             expect(page.locator("#hint")).to_contain_text("Choose Mark")
             page.click("#togglePreview")
             expect(page.locator("#shield")).to_be_visible()
+            (root / "preview-hidden").touch()
             page.wait_for_selector("#newTake:enabled")
+            (root / "preview-hidden").unlink()
             expect(page.locator("#status")).to_have_text("Replay")
             mark, = page.evaluate("current.marks")
             assert (mark["x"], mark["y"]) == (.75, .25)
@@ -278,7 +290,8 @@ def check(root, page):
             page.wait_for_selector("#record:enabled")
         # A supplied local transcript lets this check exercise FFmpeg and links
         # without requiring installed speech models.
-        row = dict(start_ms=0, end_ms=15000, text="Sample", marks=[])
+        last = json.loads((take / "info.json").read_text())["marks"][-1]
+        row = dict(start_ms=0, end_ms=last["ms"] + 1000, text="Sample", marks=[])
         (take / "transcript-1.json").write_text(json.dumps(dict(segments=[row], engine="small")))
         page.reload()
         open_latest(page)

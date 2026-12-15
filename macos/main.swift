@@ -10,7 +10,7 @@ try MainActor.assumeIsolated {
     let guide = Guide()
     guide.size = frame
     guide.started = (options["started"] as? Double ?? Date().timeIntervalSince1970 * 1000) / 1000
-    guide.tab = options["tab"] as? Bool == true
+    guide.live = options["live"] as? Bool == true
     guide.monitor = options["monitor"] as? Bool == true
     guide.show(on: screen)
     FileHandle.standardOutput.write(Data("ready\n".utf8))

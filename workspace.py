@@ -36,7 +36,7 @@ def supported():
         return False
 
 
-def move(request, marker):
+def move(request, marker, host):
     # Chrome publishes the new title asynchronously. Keep identity checks and
     # the action on one connection so IDs cannot cross compositor restarts.
     for attempt in range(8):
@@ -49,12 +49,21 @@ def move(request, marker):
     if len(matches) != 1:
         return "Could not identify Pointtake. Focus its app window and try again."
     recorder = matches[0]
-    if (type(recorder["id"]) is not int or not recorder["is_focused"] or
+    if (type(recorder["id"]) is not int or
             not (recorder["app_id"] or "").startswith("chrome-127.0.0.1__-")):
+        return "Focus the Pointtake Chrome app window and try again."
+    # Chrome's own sharing indicator sometimes takes focus before the bar
+    # starts. Match its process, workspace and exact origin. Never move it.
+    focus = next((w for w in windows if w["is_focused"]), None)
+    if focus != recorder and not (
+            focus and focus.get("is_floating") and not focus.get("app_id")
+            and recorder.get("pid") and focus.get("pid") == recorder["pid"]
+            and focus["workspace_id"] == recorder["workspace_id"]
+            and (focus.get("title") or "").startswith(f"http://{host} ")):
         return "Focus the Pointtake Chrome app window and try again."
     spaces = request("Workspaces")
     source = next(s for s in spaces if s["id"] == recorder["workspace_id"] and s["is_focused"])
-    others = [w for w in windows if w["workspace_id"] == source["id"] and w != recorder]
+    others = [w for w in windows if w["workspace_id"] == source["id"] and w not in (recorder, focus)]
     if not others:
         return "The recorder already has its own workspace."
     column = recorder["layout"]["pos_in_scrolling_layout"]
@@ -67,7 +76,7 @@ def move(request, marker):
                    s["active_window_id"] is None and s["id"] not in occupied), None)
     if not target or type(target["id"]) is not int:
         return "No spare workspace on this display. Keep recording here."
-    if request("FocusedWindow") != recorder:
+    if request("FocusedWindow") != focus or (focus != recorder and recorder not in request("Windows")):
         return "Focus Pointtake and try again."
     request({"Action": {"MoveWindowToWorkspace": {
         "window_id": recorder["id"], "reference": {"Id": target["id"]}, "focus": False
@@ -78,13 +87,13 @@ def move(request, marker):
     return ""
 
 
-def move_aside(marker):
+def move_aside(marker, host):
     if not re.fullmatch(r"[0-9a-f]{32}", marker):
         return "Move unavailable. Keep recording here."
     try:
         with connection() as request:
             if compatible(request):
-                return move(request, marker)
+                return move(request, marker, host)
             return "Move requires niri 26.04 or later."
     except (OSError, KeyError, TypeError, ValueError, AttributeError, IndexError, StopIteration):
         return "Could not verify the move. Check the niri overview."

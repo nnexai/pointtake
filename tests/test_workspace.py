@@ -29,12 +29,12 @@ class WorkspaceTests(unittest.TestCase):
                 "FocusedWindow": self.focus}[query]
 
     def test_exact_ids_without_following(self):
-        self.assertEqual(workspace.move(self.request, self.marker), "")
+        self.assertEqual(workspace.move(self.request, self.marker, "127.0.0.1:1234"), "")
         self.assertEqual(self.actions, [{"Action": {"MoveWindowToWorkspace": {
             "window_id": 14, "reference": {"Id": 23}, "focus": False}}}])
 
     def refused(self):
-        self.assertTrue(workspace.move(self.request, self.marker))
+        self.assertTrue(workspace.move(self.request, self.marker, "127.0.0.1:1234"))
         self.assertEqual(self.actions, [])
 
     def test_browser_missing_id_lost_focus_and_wrong_title(self):
@@ -58,6 +58,23 @@ class WorkspaceTests(unittest.TestCase):
         self.refused()
         self.windows.pop()
         self.refused()
+
+    def test_chrome_sharing_indicator_can_hold_focus_but_never_moves(self):
+        self.app.update(pid=77, is_focused=False)
+        indicator = dict(self.app, id=22, app_id="", is_floating=True, is_focused=True,
+                         title="http://127.0.0.1:1234 is sharing a window.")
+        self.focus = indicator
+        self.windows.append(indicator)
+        for change in (dict(pid=99), dict(app_id="other"), dict(is_floating=False),
+                       dict(workspace_id=9), dict(title="http://127.0.0.1:12345 is sharing")):
+            with patch.dict(indicator, change):
+                self.refused()
+        self.focus = self.other
+        self.refused()
+        self.focus = indicator
+        self.assertEqual(workspace.move(self.request, self.marker, "127.0.0.1:1234"), "")
+        self.assertEqual(self.actions, [{"Action": {"MoveWindowToWorkspace": {
+            "window_id": 14, "reference": {"Id": 23}, "focus": False}}}])
 
     def test_unsupported(self):
         with patch.dict("os.environ", {}, clear=True):

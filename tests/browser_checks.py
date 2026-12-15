@@ -9,7 +9,7 @@ from pathlib import Path
 
 
 @contextmanager
-def server(root, *, installed=False):
+def server(root, *, installed=False, panel=None):
     env = dict(os.environ, POINTTAKE_HOME=str(root / "library"))
     if installed:
         command = [Path.home() / ".local/bin/pointtake"]
@@ -19,6 +19,12 @@ def server(root, *, installed=False):
         env["PATH"] = str(root)
         env.pop("WAYLAND_DISPLAY", None)
         env.pop("NIRI_SOCKET", None)
+        if panel:
+            # Run a fixture through the real desktop pipes, without opening GTK or AppKit.
+            helper = root / ("pointtake-mark" if sys.platform == "darwin" else "controls.py")
+            helper.write_text(f"#!{sys.executable}\n" + panel)
+            helper.chmod(0o700)
+            env.update(WAYLAND_DISPLAY="isolated", NIRI_SOCKET=str(root / "absent.sock"))
     with subprocess.Popen([*command, "--no-browser"], env=env,
                           stdout=subprocess.PIPE, text=True) as process:
         try:

@@ -11,7 +11,7 @@ func checkControls() throws {
     guide.send = { messages.append($0) }
     guide.started = Date().timeIntervalSince1970
     guide.size = [1280, 720]
-    guide.tab = true
+    guide.live = true
     guide.show(on: screen)
     defer {
         guide.closeGuide("")
@@ -45,25 +45,62 @@ func checkControls() throws {
         precondition(messages.count == 1 && messages[0].last == 10)
         let mark = try JSONSerialization.jsonObject(with: messages.removeFirst()) as! [String: Any]
         precondition(mark["output"] as? String == "mac" && mark["frame"] as? [Int] == guide.size)
-        precondition(mark["x"] as? Double == x && mark["y"] as? Double == y)
+        precondition(abs((mark["x"] as! Double) - x) < 0.00001)
+        precondition(abs((mark["y"] as! Double) - y) < 0.00001)
         if let pressed = pressed { precondition(abs((mark["at"] as! Double) - pressed) < 0.001) }
+    }
+
+    func request() throws -> Int {
+        precondition(messages.count == 1)
+        let event = try JSONSerialization.jsonObject(with: messages.removeFirst()) as! [String: Int]
+        return event["preview"]!
+    }
+
+    // Create a local asymmetric image. It never comes from the desktop.
+    let bitmap = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 1280, pixelsHigh: 720,
+        bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB,
+        bytesPerRow: 0, bitsPerPixel: 0)!
+    let context = NSGraphicsContext(bitmapImageRep: bitmap)!.cgContext
+    context.setFillColor(NSColor.blue.cgColor)
+    context.fill(CGRect(x: 0, y: 0, width: 1280, height: 720))
+    context.setFillColor(NSColor.red.cgColor)
+    context.fill(CGRect(x: 200, y: 80, width: 240, height: 200))
+    let jpeg = bitmap.representation(using: .jpeg, properties: [:])!.base64EncodedString()
+
+    func showPreview() throws -> GuideView {
+        let view = guide.views.first { $0.preview }!
+        precondition(view.area == nil && view.image == nil)
+        let id = try request()
+        click(view, NSPoint(x: 300, y: 250))
+        precondition(messages.isEmpty)
+        guide.receive(["preview": id, "jpeg": jpeg])
+        precondition(view.area != nil && view.image != nil && view.help.stringValue.contains("live preview"))
+        precondition(!view.help.frame.intersects(view.area!) && view.bounds.contains(view.area!))
+        precondition(guide.views.filter { $0.area != nil }.count == 1)
+        return view
+    }
+
+    func target(_ view: GuideView) -> NSPoint {
+        let rect = view.area!
+        return NSPoint(x: rect.minX + rect.width * 0.25, y: rect.minY + rect.height * 0.75)
     }
 
     // Exercise the real NSScreen path first, including press (not release) coordinates.
     let a = NSPoint(x: 100, y: 140), b = NSPoint(x: 420, y: 320)
-    let rect = NSRect(x: 100, y: 140, width: 320, height: 180)
-    let target = NSPoint(x: 180, y: 275)
     press("Mark")
-    let page = guide.views.first!
-    precondition(page.area == nil && page.help.stringValue.contains("page"))
-    click(page, a, to: b)
-    precondition(page.area == rect)
-    let help = page.help.frame
-    click(page, NSPoint(x: help.midX, y: help.midY))
-    precondition(page.help.frame != help && messages.isEmpty)
-    page.mouseDown(with: event(page, .leftMouseDown, target))
+    let page = try showPreview()
+    let destination = target(page)
+    // Sample the rendered view at the actual press. AppKit's drawing and
+    // mouse coordinates must agree even though this view is flipped.
+    let patch = NSRect(x: destination.x - 3, y: destination.y - 3, width: 6, height: 6)
+    let rendered = page.bitmapImageRepForCachingDisplay(in: patch)!
+    page.cacheDisplay(in: patch, to: rendered)
+    let pixel = rendered.colorAt(x: rendered.pixelsWide / 2, y: rendered.pixelsHigh / 2)!
+        .usingColorSpace(.deviceRGB)!
+    precondition(pixel.redComponent > 0.8 && pixel.blueComponent < 0.2)
+    page.mouseDown(with: event(page, .leftMouseDown, destination))
     let pressed = guide.press!.at
-    page.mouseUp(with: event(page, .leftMouseUp, NSPoint(x: 182, y: 274)))
+    page.mouseUp(with: event(page, .leftMouseUp, NSPoint(x: destination.x + 2, y: destination.y - 1)))
     try checkMark(0.25, 0.75, at: pressed)
     guide.receive(["reply": "p"])
     guide.timer!.fire()
@@ -76,7 +113,7 @@ func checkControls() throws {
     guide.receive(["reply": "t"])
     precondition(guide.status.stringValue == "Time saved")
 
-    guide.tab = false
+    guide.live = false
     guide.monitor = true
     guide.receive(["frame": [Int(screen.frame.width), Int(screen.frame.height)]])
     press("Mark")
@@ -95,9 +132,12 @@ func checkControls() throws {
     let barOrigin = guide.bar.frame.origin
     guide.receive(["frame": [1920, 1080]])
     press("Mark")
-    precondition(guide.views.count == 2 && !guide.bar.isVisible && guide.align.isHidden)
+    precondition(guide.views.count == 2 && !guide.bar.isVisible)
     let shield = guide.views[0], retina = guide.views[1]
     precondition(shield.area == nil && retina.area == NSRect(origin: .zero, size: left.frame.size))
+    let help = retina.help.frame
+    click(retina, NSPoint(x: help.midX, y: help.midY))
+    precondition(retina.help.frame != help)
     click(shield, a)
     click(retina, a, count: 2)
     click(retina, a, to: b)
@@ -131,74 +171,66 @@ func checkControls() throws {
     guide.timer!.fire()
     precondition(guide.status.stringValue == "Time saved" && guide.bar.frame.origin == barOrigin)
 
-    // No aspect match falls back to drawing, as do shared windows and tabs.
+    // A nonmatching display gets one frame. A stale or wrong-size frame cannot arm it.
     guide.receive(["frame": [1000, 1000]])
     press("Mark")
+    let old = try request()
+    cancel(guide.views[1])
+    press("Mark")
+    let current = try request()
+    guide.receive(["preview": old, "jpeg": jpeg])
     precondition(guide.views.allSatisfy { $0.area == nil })
-    click(guide.views[1], a, to: NSPoint(x: 300, y: 340))
-    precondition(guide.views[1].area?.width == 200)
-    cancel(guide.views[2])
+    guide.receive(["preview": current, "jpeg": jpeg])
     precondition(guide.views.isEmpty && messages.isEmpty)
 
     guide.monitor = false
+    guide.live = true
     guide.receive(["frame": [1280, 720]])
     press("Mark")
-    let window = guide.views[1], moved = guide.views[2]
-    precondition(window.help.stringValue.contains("entire"))
-    click(window, a, to: NSPoint(x: -220, y: 320)) // same aspect, off display
-    click(window, a, to: NSPoint(x: 300, y: 340)) // wrong aspect
-    precondition(window.area == nil)
-    click(window, b, to: a)
-    click(window, NSPoint(x: 90, y: 150))
-    precondition(window.area == rect && messages.isEmpty)
-    click(moved, a, to: b)
-    precondition(window.area == nil && moved.area == rect)
-    click(window, target)
+    let window = try showPreview()
+    let shielded = guide.views.first { $0 !== window }!
+    click(shielded, a)
+    click(window, NSPoint(x: 2, y: 150))  // letterbox
+    click(window, b, to: a)               // drags never mark
     precondition(messages.isEmpty)
-    click(moved, target)
+    click(window, target(window))
     try checkMark(0.25, 0.75)
     guide.receive(["reply": "?"])
     guide.timer!.fire()
     precondition(guide.status.stringValue == "Check Marks")
+
     press("Mark")
-    precondition(guide.views[1].area == nil && guide.views[2].area == rect)
-    click(guide.views[2], target, to: NSPoint(x: 500, y: 455))
-    precondition(guide.views[2].area?.origin == target && messages.isEmpty)
-    cancel(guide.views[0])
-    press("Redraw area")
-    precondition(guide.views.allSatisfy { $0.area == nil })
-    click(guide.views[1], a, to: b)
+    let cancellable = try showPreview()
+    click(cancellable, NSPoint(x: cancellable.help.frame.midX, y: cancellable.help.frame.midY))
+    precondition(guide.views.isEmpty && guide.status.stringValue == "Cancelled")
+    press("Mark")
+    _ = try showPreview()
     guide.timer!.fire()
     precondition(guide.views.isEmpty && guide.status.stringValue == "Timed out")
 
-    // A changed scale invalidates alignment even before a system notification.
-    layout[1] = Display(id: left.id, frame: left.frame, scale: 1)
+    // A changed scale invalidates a gesture even before a system notification.
     press("Mark")
-    precondition(guide.views.allSatisfy { $0.area == nil })
-    let stale = guide.views[1]
-    click(stale, a, to: b)
-    stale.mouseDown(with: event(stale, .leftMouseDown, target))
-    let release = event(stale, .leftMouseUp, target)
-    layout.remove(at: 1)
+    let stale = try showPreview()
+    stale.mouseDown(with: event(stale, .leftMouseDown, target(stale)))
+    let release = event(stale, .leftMouseUp, target(stale))
+    layout[1] = Display(id: left.id, frame: left.frame, scale: 1)
     stale.mouseUp(with: release)
     precondition(guide.views.isEmpty && messages.isEmpty && guide.bar.isVisible)
-    layout.insert(left, at: 1)
     press("Mark")
-    guide.end(stale, at: target)
-    precondition(guide.views.allSatisfy { $0.area == nil } && messages.isEmpty)
-    click(guide.views[1], a, to: b)
-    guide.screensChanged() // reconnect with identical geometry
+    guide.end(stale, at: target(stale))
+    _ = try showPreview()
+    guide.screensChanged()  // reconnect with identical geometry
     press("Mark")
-    precondition(guide.views.allSatisfy { $0.area == nil })
-    click(guide.views[2], a, to: b)
+    let late = try request()
     guide.receive(["frame": [1920, 1080]])
+    guide.receive(["preview": late, "jpeg": jpeg])
     precondition(guide.views.isEmpty && guide.status.stringValue == "Size changed")
-    press("Mark")
-    precondition(guide.views.allSatisfy { $0.area == nil })
 
     // Resizing mid-save closes every panel without freeing the pending reply.
-    click(guide.views[1], a, to: b)
-    click(guide.views[1], target)
+    guide.receive(["frame": [1280, 720]])
+    press("Mark")
+    let saving = try showPreview()
+    click(saving, target(saving))
     try checkMark(0.25, 0.75)
     guide.receive(["frame": [1280, 720]])
     press("Mark")
@@ -206,8 +238,8 @@ func checkControls() throws {
     guide.receive(["reply": "p"])
     precondition(guide.status.stringValue == "Mark saved")
     press("Mark")
-    click(guide.views[1], a, to: b)
-    click(guide.views[1], target)
+    let delayed = try showPreview()
+    click(delayed, target(delayed))
     try checkMark(0.25, 0.75)
     guide.timer!.fire()
     precondition(guide.views.isEmpty && guide.status.stringValue == "Check Marks")
@@ -225,4 +257,4 @@ func checkControls() throws {
 }
 
 try MainActor.assumeIsolated { try checkControls() }
-print("AppKit multi-display marking, alignment, acknowledgements, timeout, time and stop passed")
+print("AppKit multi-display marking, preview, acknowledgements, timeout, time and stop passed")

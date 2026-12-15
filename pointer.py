@@ -1,4 +1,5 @@
 """Recording-scoped desktop controls and one-shot shortcut helper."""
+import base64
 import json
 import os
 import re
@@ -8,6 +9,7 @@ import subprocess
 import shutil
 import socket
 import sys
+import threading
 import time
 from pathlib import Path
 from queue import Empty, Queue
@@ -70,7 +72,7 @@ def instructions():
 
 
 class UnknownBounds(ValueError):
-    """No trustworthy position. Keep the gesture time only."""
+    """Direct pointing is unavailable. Use a preview or save only the time."""
 
 
 class TimeSaved(Exception):
@@ -103,15 +105,17 @@ def window_bounds(window, output, frame):
     logical = output["logical"]
     if w <= 0 or h <= 0:
         raise ValueError
-    if window["is_floating"] and layout.get("tile_pos_in_workspace_view") is not None:
+    if layout.get("tile_pos_in_workspace_view") is not None:
         x, y = layout["tile_pos_in_workspace_view"]
         dx, dy = layout["window_offset_in_tile"]
         x, y = x + dx, y + dy
     elif (w, h) == (logical["width"], logical["height"]):
-        # niri has no viewport-relative position for scrolling tiles.
+        # A screen-sized window has no room for an offset.
         x = y = 0
     else:
         raise UnknownBounds("Tile position unavailable.")
+    if x < 0 or y < 0 or x + w > logical["width"] or y + h > logical["height"]:
+        raise UnknownBounds("Window extends beyond the display.")
     # Allow encoder rounding, but reject different aspect ratios (popups,
     # client shadows, changed source). Both input and layout use logical px.
     fw, fh = frame
@@ -163,10 +167,21 @@ def resize(take, frame):
         panel.send(json.dumps({"frame": frame}).encode())
 
 
+def preview(take, serial, data):
+    """Only answer a frame request from the current recording's own bar."""
+    panel = panels.get(take)
+    if not panel or panel.requested != serial:
+        return
+    panel.requested = None
+    panel.send(json.dumps({"preview": serial, "jpeg": base64.b64encode(data).decode("ascii")}).encode())
+
+
 class PanelProcess:
     """One line per message on both desktops. No global input or capture hook."""
 
     def __init__(self, options):
+        self.requested = None
+        self.writer = threading.Lock()
         if sys.platform == "darwin":
             command = [Path(__file__).with_name("pointtake-mark")]
             env = None
@@ -186,8 +201,15 @@ class PanelProcess:
         return self.process.stdout.fileno()
 
     def send(self, packet):
-        # Each short update is a single atomic write, including the newline.
-        self.process.stdin.write(packet + b"\n")
+        # Preview frames exceed PIPE_BUF. Never interleave a theme, resize or
+        # acknowledgement with an in-flight image from a different thread.
+        with self.writer:
+            data = memoryview(packet + b"\n")
+            while data:
+                written = self.process.stdin.write(data)
+                if not written:
+                    raise BrokenPipeError
+                data = data[written:]
 
     def read(self):
         return self.process.stdout.readline(512).rstrip(b"\n")
@@ -246,12 +268,14 @@ def serve(handler, path, request, take=None):
             handler.end_headers()
             monitor = sys.platform == "darwin" and request.get("monitor") is True
             mode = "screen" if monitor or (source and isinstance(source[1], str)) else (
-                "window" if source else "time")
+                "window" if source else "preview")
             send({"ready": mode})
             if take and (sys.platform == "darwin" or
                          (os.environ.get("WAYLAND_DISPLAY") and os.environ.get("NIRI_SOCKET"))):
                 try:
-                    panel = PanelProcess(dict(source=source, frame=frame, tab=request.get("tab") is True,
+                    live = (isinstance(source[1], int) if source else
+                            request.get("tab") is True or request.get("window") is True)
+                    panel = PanelProcess(dict(source=source, frame=frame, live=live,
                                               monitor=monitor, started=started))
                     panels[take] = panel
                 except OSError:
@@ -279,6 +303,13 @@ def serve(handler, path, request, take=None):
                         event = json.loads(packet)
                         if not isinstance(event, dict):
                             raise ValueError
+                        if set(event) == {"preview"}:
+                            serial = event["preview"]
+                            if type(serial) is not int or not 0 < serial < 2**53:
+                                raise ValueError
+                            panel.requested = serial
+                            send(event)
+                            continue
                         output = event.pop("output")
                         size = event.pop("frame")
                         if not valid_frame(size):

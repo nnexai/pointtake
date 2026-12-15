@@ -6,21 +6,20 @@
 
 Keep the Pointtake window open. The timer on the floating bar starts with the recording. **Mark** arms the guide, **Save time** saves a cue immediately and **Stop & save** ends the recording. Use **Save time** for a moving target, a hover effect, a whole-screen comment or anything you want to position in replay.
 
-1. Bring the shared app to the front. Keep the full shared picture visible on one monitor.
-2. Press **Mark**. If the guide asks, drag between opposite corners of the shared picture. For a Chrome tab, include only the page. For a window, include the title bar and any other controls that appear in the preview.
-3. Check the yellow border. **Redraw area** corrects a bad alignment. Click the target as you speak. Pointtake saves the time of the press and shows confirmation when the mark has been written.
-4. Right-click to cancel before marking. Each step times out after 15 seconds. If confirmation is missing, check **Marks** before repeating.
+1. Press **Mark**. Look for the yellow border around the shared window, screen or preview. There’s no area to draw.
+2. Click your target inside the border as you speak. Pointtake saves the time of the press and confirms when it has written the mark. If confirmation is missing, check **Marks** before repeating.
+3. To cancel, right-click anywhere. The guide also closes after 15 seconds of inactivity. If the picture changes size or you reconnect a display, press **Mark** again.
 
-The guide catches clicks only while armed and can interrupt hover effects. It needs no global input listener. Chrome does not identify a shared tab to desktop apps. Check the border again after moving, resizing or changing the visible window. A change in the video dimensions clears the alignment.
+The guide intercepts the click, so your target won’t activate. It can interrupt hover effects. If Pointtake can’t determine the source’s desktop position, the guide shows the picture already coming from Chrome. This works even with the recorder’s preview hidden. The temporary preview stays in memory on this device and needs no extra recording permission or global input listener. A screen with unknown bounds gets a single snapshot to avoid repeating the picture.
 
 ## macOS
 
 The bar floats across Spaces. Drag its background to park it wherever you like. Press **Mark** there and use the guides on your displays. The bar returns after you mark or cancel.
 
-- **Window or tab** — Drag around the shared picture on the display where you see it, then click a target. If you move it to another display, press **Mark** and drag there to replace the old border.
-- **Entire screen** — Look for a yellow border on displays with the same proportions as the recording. Chrome doesn’t tell the bar which of several matching screens you chose. Click only on the one you shared. If none match, drag around the shared picture first.
+- **Window or tab** — Chrome gives Pointtake the picture without its desktop coordinates. Click a target in the live preview on the bar’s display. Drag the bar to another display if you’d prefer to mark there.
+- **Entire screen** — Look for a yellow border on displays with the same proportions as the recording. Chrome doesn’t tell the bar which of several matching screens you chose. Click only on the one you shared. If none match, click the snapshot on the bar’s display.
 
-If the marking instructions cover a target, click the instructions to move them to the opposite edge.
+When marking directly on a display, click the instructions to move them to the opposite edge. In a preview the instructions are above the picture. Click them to cancel.
 
 For a keyboard shortcut, create a **Run Shell Script** action in Shortcuts with `~/.local/bin/pointtake --mark-time` and assign a key combination. It saves the time only.
 
@@ -28,15 +27,15 @@ For a keyboard shortcut, create a **Run Shell Script** action in Shortcuts with 
 
 Install the [GTK dependencies](../README.md#linux) for the system Python. Start Pointtake from your niri session. Each display gets a bar. Press **Mark** on any of them, even if another display has keyboard focus.
 
-- For a fixed PipeWire share, the guide points you to the shared display. For windows, keep the shared app in front on its visible workspace. A screen and some full-screen or floating windows get a border automatically.
-- For tabs and scrolling tiles, drag around the picture on the display showing it. Look for **Ready on** and the connector name. Drag on another eligible display to move the alignment. Use **Redraw area** to correct it on the same display.
-- If marking is unavailable, close the overview and bring the shared window to the front. Check the border after scrolling the desktop. After reconnecting a monitor or changing display scale, press **Mark** again.
+- **Screen or window with known bounds** — Point directly on the outlined display or window. Keep the shared window in front and fully on one display for direct marking.
+- **Scrolling tile** — niri can report the window size without its position in the scrolling workspace. Pointtake shows the live picture on the shared window’s display when that window is active.
+- **Tab or other unlocated share** — Click the preview on the display where you pressed **Mark**. This also works for a window on a hidden workspace. Close the niri overview before marking.
 
 The bars use GTK 4 Layer Shell, take no keyboard focus and reserve no desktop space. Use **↕** to switch corners and **Move guide** to shift the instructions away from a target. **Cancel** on any display dismisses all guides.
 
 On niri 26.04 or later, the launcher can move Pointtake to an empty, unnamed workspace on the same display. Clear **Move Pointtake aside when the floating bar is ready** before starting to keep the recorder in place. **Move recorder aside** also works manually during capture. Use the niri overview (usually **Mod+O**) to return to replay.
 
-Only the dedicated Chrome app window can move. A temporary random title, the Chrome app ID and the focused window ID identify it. If the recorder shares a column with another tile, has its own workspace, lacks focus or no spare workspace exists, it stays put. Avoid rearranging windows during the move. Pointtake makes no changes to niri settings.
+Only the dedicated Chrome app window can move. Pointtake checks its temporary random title, Chrome app ID and window ID. Either the recorder or Chrome’s own sharing indicator must have focus. If the recorder shares a column with another tile, has its own workspace or no spare workspace exists, it stays put. Avoid rearranging windows during the move. Pointtake makes no changes to niri settings.
 
 ### Optional niri shortcut
 

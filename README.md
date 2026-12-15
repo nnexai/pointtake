@@ -38,26 +38,26 @@ The installer puts the app in `~/.local/opt/pointtake` and verifies the [Whisper
 
 1. Open the source you want to show. Choose one of the three options in Pointtake, confirm the actual source in Chrome’s picker, then allow the default microphone. Chrome can offer other categories in the same picker. Pointtake follows your final choice.
 2. Wait for **Recording · Mic** and check the level meter. Describe what you see. Pointtake records microphone narration only.
-3. Choose **Mark** on the floating bar, check the yellow border and click a target as you speak. The guide intercepts the click, so it won’t press the underlying control. You can also click in the live preview. Use **Save time** when you want to keep talking and decide where to point later.
+3. Choose **Mark** on the floating bar, then click the target inside the yellow border as you speak. The border appears on the shared source or on a temporary preview of it. Your click won’t press the underlying control. Use **Save time** to decide where to point later.
 4. Choose **Stop & save** on the bar or in Pointtake, or stop sharing in Chrome. Wait for **Replay** before closing Pointtake.
 
 | Choose | Useful for | How to mark |
 | --- | --- | --- |
-| **Web page** | A page or web app in one Chrome tab | If prompted, drag around the page, excluding the toolbar and sharing banner. |
-| **App window** | A native app, editor or browser window | Include all the window edges and controls shown in the preview. Separate dialogs may need a screen share. |
+| **Web page** | A page or web app in one Chrome tab | Click the target in the page preview. Chrome’s toolbar stays out of the picture. |
+| **App window** | A native app, editor or browser window | Click directly on the outlined window or in its preview. Separate dialogs may need a screen share. |
 | **Entire screen** | Switching apps or showing the whole desktop | Check the shared display. Use **Save time** for general layout feedback. The preview starts hidden to avoid repeating the screen. |
 
-A screen share can include notifications, the floating bar and the guide. Close private windows first. Keep the source visible and on one display. If you move or resize it, check the border and use **Redraw area** as needed.
+A screen share can include notifications, the floating bar and the guide. Close private windows first. Right-click to cancel a mark. If the source changes size while you’re pointing, press **Mark** again.
 
 ### Using two or more displays
 
 Chrome records one source at a time. Choose the screen, window or tab you want to discuss, even if Pointtake is on another display.
 
-- **macOS** — Leave the floating bar where it’s convenient. Press **Mark** and point on the shared display. If several displays have yellow borders, use the one you selected in Chrome.
-- **niri** — Press **Mark** on any bar. Follow the yellow border to a verified share or drag around the picture on the display where you see it. On niri 26.04+ Pointtake can move itself to a spare workspace.
+- **macOS** — The window or tab preview appears on the display with the floating bar. For a screen share, point on the display you selected in Chrome.
+- **niri** — Press **Mark** on any bar and follow the yellow border. Pointtake uses the shared display when it can identify it. On niri 26.04+ the recorder can move itself to a spare workspace.
 - **Without a native bar** — Choose **Float controls** in supported Chrome versions. For an entire screen, move the mini window to an unshared display, choose **Show preview** and click the target in that preview.
 
-See [floating controls, alignment and shortcuts](docs/controls.md).
+See [floating controls and shortcuts](docs/controls.md).
 
 ## Replay, transcribe and export
 

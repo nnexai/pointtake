@@ -5,7 +5,7 @@ from http.client import HTTPConnection
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import media
 import pointtake as app
@@ -123,7 +123,7 @@ class LocalServerTests(unittest.TestCase):
             self.request(path + "/aside", body)
             self.request(path + "/release", take["owner"])
             self.request(path + "/aside", body, 409)
-            move.assert_called_once_with(marker)
+            move.assert_called_once_with(marker, self.server.host)
 
     def test_shortcut_requires_session_and_an_unfinished_take(self):
         take = json.loads(self.request("/test/new", b""))
@@ -138,6 +138,26 @@ class LocalServerTests(unittest.TestCase):
             (self.root / take["id"] / "take.webm").touch()
             self.request(path, "[640,480]", 404)
             ipc.assert_not_called()
+
+    def test_preview_answers_only_the_current_request_and_never_touches_disk(self):
+        take = json.loads(self.request("/test/new", b"window"))
+        other = json.loads(self.request("/test/new", b"browser"))
+        path = "/test/" + take["id"] + "/"
+        panel = Mock(requested=3)
+        with patch.dict(app.pointer.panels, {take["id"]: panel}):
+            self.request(path + "preview/3", b"frame", 403, Origin="http://example.org")
+            self.request(path + "preview/3", b"", 413, **{"Content-Length": str(4 * 1024**2)})
+            self.request("/test/" + other["id"] + "/preview/3", b"unrelated")
+            self.request(path + "preview/2", b"late")
+            panel.send.assert_not_called()
+            self.request(path + "preview/3", b"frame")
+            self.request(path + "preview/3", b"duplicate")
+            panel.send.assert_called_once()
+            self.assertEqual(json.loads(panel.send.call_args.args[0]), {"preview": 3, "jpeg": "ZnJhbWU="})
+            self.request(path + "release", take["owner"])
+            self.request(path + "preview/3", b"after", 409)
+        self.assertEqual([p.name for p in (self.root / take["id"]).iterdir()], ["info.json"])
+        self.assertEqual(app.load(self.root / take["id"])["marks"], [])
 
     def test_timestamp_requires_placement_at_original_time_before_export(self):
         take = json.loads(self.request("/test/new", b""))

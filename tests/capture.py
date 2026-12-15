@@ -131,6 +131,54 @@ def check_screen_marks(page, mini, errors):
     return mini
 
 
+def check_native_preview(root, page):
+    # Ask for two frames over real pipes. Hide Chrome's preview, verify the
+    # pixels came from the selected source and mark the sample's white square.
+    helper = """
+import base64, json, subprocess, time
+
+def receive(key):
+    while True:
+        packet = json.loads(input())
+        if key in packet:
+            return packet
+
+options = receive("frame")
+assert options["frame"] == [640, 360] and options["live"]
+print("ready", flush=True)
+for serial in (1, 2):
+    time.sleep(.2)
+    print(json.dumps({"preview": serial}), flush=True)
+    frame = receive("preview")
+    assert frame["preview"] == serial
+    rgb = subprocess.check_output(["ffmpeg", "-v", "error", "-i", "pipe:0",
+                                   "-f", "rawvideo", "-pix_fmt", "rgb24", "-"],
+                                  input=base64.b64decode(frame["jpeg"], validate=True))
+    center = (90 * 640 + 480) * 3
+    assert len(rgb) == 640 * 360 * 3 and min(rgb[center:center + 3]) > 220 and rgb[0] < 60
+print(json.dumps(dict(output="sample", frame=options["frame"], at=time.time()*1000,
+                      x=.75, y=.25)), flush=True)
+assert receive("reply")["reply"] == "p"
+print("stop", flush=True)
+"""
+    with server(root, panel=helper) as url:
+        page.goto(url)
+        for source in ("window", "browser"):
+            page.evaluate("v => { window.actual = v }", source)
+            page.click(f'[data-surface="{source}"]')
+            expect(page.locator("#hint")).to_contain_text("Choose Mark")
+            page.click("#togglePreview")
+            expect(page.locator("#shield")).to_be_visible()
+            page.wait_for_selector("#newTake:enabled")
+            expect(page.locator("#status")).to_have_text("Replay")
+            mark, = page.evaluate("current.marks")
+            assert (mark["x"], mark["y"]) == (.75, .25)
+            assert page.evaluate("streams.length") == (2 if source == "window" else 4)
+            assert page.evaluate("streams.every(stream => !stream.active)")
+            page.click("#newTake")
+            page.wait_for_selector("#record:enabled")
+
+
 def check(root, page):
     copy_app(root)
     for tool in ("ffmpeg", "ffprobe"):
@@ -259,7 +307,8 @@ def check(root, page):
             assert min(rgb[center:center + 3]) > 220
             assert any(r > 200 and g > 150 and b < 100
                        for r, g, b in (rgb[i:i + 3] for i in range(center - 75, center - 36, 3)))
-        assert not errors, errors
+    check_native_preview(root, page)
+    assert not errors, errors
 
 
 if __name__ == "__main__":

@@ -312,11 +312,17 @@ class Handler(BaseHTTPRequestHandler):
                 return self.serve_file(ROOT / match[1] / match[2])
         else:
             size = int(self.headers.get("Content-Length", 0))
-            if not 0 <= size <= 64 * 1024**2:
+            preview = re.fullmatch(f"({ID})/preview/([1-9][0-9]{{0,15}})", path)
+            if not 0 <= size <= (3 if preview else 64) * 1024**2:
                 return self.reply({}, 413)
             body = self.rfile.read(size)
             if len(body) != size:
                 raise ValueError
+            if preview:
+                if ROOT / preview[1] not in ACTIVE:
+                    return self.reply({}, 409)
+                pointer.preview(preview[1], int(preview[2]), body)
+                return self.reply({})
             if path == "new":
                 info = {"created": int(time.time() * 1000), "marks": []}
                 # Keep only the surface kind. Never store a tab URL or window title.
@@ -336,7 +342,7 @@ class Handler(BaseHTTPRequestHandler):
                 owner, _, marker = body.decode().partition("/")
                 if not owner or ACTIVE.get(ROOT / match[1]) != owner:
                     return self.reply({}, 409)
-                return self.reply(workspace.move_aside(marker))
+                return self.reply(workspace.move_aside(marker, self.server.host))
             match = re.fullmatch(f"({ID})/points", path)
             if match:
                 folder = ROOT / match[1]

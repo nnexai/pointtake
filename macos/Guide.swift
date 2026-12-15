@@ -14,8 +14,8 @@ func makePanel() -> NSPanel {
     return window
 }
 
-// Only the panel uses global coordinates. Mouse events, borders and the cached
-// alignment all use flipped logical points within a single display.
+// Only the panel uses global coordinates. Mouse events, borders and previews
+// use flipped logical points within a single display.
 struct Display: Equatable {
     let id: UInt32
     let frame: NSRect
@@ -34,7 +34,9 @@ final class GuideView: NSView {
     weak var guide: Guide?
     let screen: Display
     let help = NSTextField(wrappingLabelWithString: "")
-    var area: NSRect?, drag: NSRect?, hit: NSPoint?
+    var area: NSRect?, hit: NSPoint?
+    var preview = false
+    var image: NSImage?
 
     init(display: Display, guide: Guide) {
         self.screen = display
@@ -61,20 +63,27 @@ final class GuideView: NSView {
     }
 
     func prompt(_ text: String, saving: Bool = false) {
-        help.stringValue = saving ? text : text + "\nClick here to move help. Right-click to cancel."
+        let hint = preview ? "To cancel, click this message or right-click." : "Click here to move help. Right-click to cancel."
+        help.stringValue = saving ? text : text + "\n" + hint
         let limit = NSRect(x: 0, y: 0, width: bounds.width - 32, height: bounds.height)
         let size = help.cell!.cellSize(forBounds: limit)
         help.setFrameSize(NSSize(width: ceil(size.width) + 12, height: ceil(size.height) + 4))
-        moveHelp(toTop: (hit?.y ?? area?.midY ?? 0) >= bounds.midY)
+        if preview {
+            help.setFrameOrigin(NSPoint(x: bounds.midX - help.frame.width / 2, y: 30))
+        } else {
+            moveHelp(toTop: (hit?.y ?? area?.midY ?? 0) >= bounds.midY)
+        }
         needsDisplay = true
     }
 
     override func draw(_ dirtyRect: NSRect) {
         // A completely clear window passes clicks through on macOS.
-        NSColor.black.withAlphaComponent(0.08).setFill()
+        NSColor.black.withAlphaComponent(image == nil ? 0.08 : 0.94).setFill()
         bounds.fill(using: .copy)
         NSColor.systemYellow.setStroke()
-        if let box = area ?? drag {
+        if let box = area {
+            image?.draw(in: box, from: .zero, operation: .copy, fraction: 1,
+                        respectFlipped: true, hints: nil)
             let border = NSBezierPath(rect: box.insetBy(dx: 1.5, dy: 1.5))
             border.lineWidth = 3
             border.stroke()
@@ -107,16 +116,18 @@ final class GuideView: NSView {
 final class Guide: NSObject {
     let bar = makePanel()
     let status = NSTextField(labelWithString: "REC")
-    let align = NSButton(title: "Redraw area", target: nil, action: nil)
     var send: (Data) -> Void = { FileHandle.standardOutput.write($0) }
     var displays: () -> [Display] = { Display.current() }
     var size = [Int]()
-    var monitor = false, tab = false
+    var monitor = false, live = false
     var started = 0.0, resumeClock = 0.0
 
     private var layout = [Display]()
     private var matches = [Display]()
-    private var alignment: (display: Display, area: NSRect)?
+    private var preview: GuideView?
+    private var serial = 0
+    private var requested: Int?
+    private var refresh: Timer?
     private var panels = [NSPanel]()
     var views: [GuideView] { panels.compactMap { $0.contentView as? GuideView } }
 
@@ -154,29 +165,7 @@ final class Guide: NSObject {
         status.stringValue = String(format: "● %02d:%02d", seconds / 60, seconds % 60)
     }
 
-    private func updateLayout() {
-        let current = displays()
-        if current != layout { alignment = nil }
-        layout = current
-        matches = monitor ? layout.filter { fits($0.frame) } : []
-        let hidden = !matches.isEmpty
-        if align.isHidden != hidden {
-            align.isHidden = hidden
-            if let stack = bar.contentView as? NSStackView {
-                // Leave the origin alone unless revealing Redraw area would
-                // push Stop & save past the edge of the display.
-                let visible = NSScreen.screens.first { $0.visibleFrame.contains(bar.frame) }?.visibleFrame
-                bar.setContentSize(stack.fittingSize)
-                if let visible = visible, bar.frame.maxX > visible.maxX {
-                    bar.setFrameOrigin(NSPoint(x: visible.maxX - bar.frame.width, y: bar.frame.minY))
-                }
-            }
-        }
-    }
-
     @objc func screensChanged(_ notification: Notification? = nil) {
-        alignment = nil
-        updateLayout()
         closeGuide("New layout")
         // AppKit usually relocates the bar on disconnect. Recover it if stranded.
         if !NSScreen.screens.contains(where: { $0.visibleFrame.intersects(bar.frame) }),
@@ -187,10 +176,7 @@ final class Guide: NSObject {
         let mark = NSButton(title: "Mark", target: self, action: #selector(arm))
         let time = NSButton(title: "Save time", target: self, action: #selector(saveTime))
         time.toolTip = "Save this moment and place the mark in replay"
-        mark.toolTip = "Mark on the shared display, wherever this bar is."
-        align.target = self
-        align.action = #selector(reset)
-        updateLayout()
+        mark.toolTip = "Click a target in the shared picture"
         NotificationCenter.default.addObserver(self, selector: #selector(screensChanged(_:)),
             name: NSApplication.didChangeScreenParametersNotification, object: nil)
         updateClock()
@@ -201,7 +187,7 @@ final class Guide: NSObject {
         status.widthAnchor.constraint(equalToConstant: 104).isActive = true
         let stop = NSButton(title: "Stop & save", target: self, action: #selector(stopRecording))
         stop.bezelColor = .systemRed
-        let stack = NSStackView(views: [status, mark, time, align, stop])
+        let stack = NSStackView(views: [status, mark, time, stop])
         stack.edgeInsets = NSEdgeInsets(top: 7, left: 12, bottom: 7, right: 10)
         stack.wantsLayer = true
         stack.layer?.cornerRadius = 12
@@ -247,6 +233,7 @@ final class Guide: NSObject {
             timer?.invalidate()
             timer = nil
         }
+        stopPreview()
         press = nil
         for panel in panels { panel.close() }
         panels.removeAll()
@@ -260,6 +247,7 @@ final class Guide: NSObject {
             event["x"] = Double(point.x)
             event["y"] = Double(point.y)
         }
+        stopPreview()
         pending = position == nil ? .time : .mark
         deadline()
         if let data = try? JSONSerialization.data(withJSONObject: event) {
@@ -279,19 +267,65 @@ final class Guide: NSObject {
         send(Data("stop\n".utf8))
     }
 
-    @objc func reset() {
-        guard pending == nil, panels.isEmpty else { return }
-        alignment = nil
-        arm()
+    private func stopPreview() {
+        refresh?.invalidate()
+        refresh = nil
+        requested = nil
+        preview = nil
+    }
+
+    @objc private func requestPicture() {
+        guard preview != nil else { return }
+        serial += 1
+        requested = serial
+        refresh = Timer.scheduledTimer(timeInterval: 2, target: self, selector: #selector(unavailable),
+                                       userInfo: nil, repeats: false)
+        send(Data("{\"preview\":\(serial)}\n".utf8))
+    }
+
+    @objc private func unavailable() {
+        closeGuide("Use Save time")
+    }
+
+    private func picture(_ id: Int, jpeg: String) {
+        guard let view = preview, id == requested else { return }
+        refresh?.invalidate()
+        requested = nil
+        guard let data = Data(base64Encoded: jpeg),
+              let bitmap = NSBitmapImageRep(data: data),
+              bitmap.pixelsWide == size[0], bitmap.pixelsHigh == size[1] else {
+            unavailable()
+            return
+        }
+        let image = NSImage(size: bitmap.size)
+        image.addRepresentation(bitmap)
+        view.image = image
+        if view.area == nil {
+            let frame = view.bounds
+            let scale = min((frame.width - 32) / CGFloat(size[0]), (frame.height - 104) / CGFloat(size[1]))
+            guard scale > 0 else { unavailable(); return }
+            let w = CGFloat(size[0]) * scale, h = CGFloat(size[1]) * scale
+            view.area = NSRect(x: (frame.width - w) / 2, y: 88 + (frame.height - 104 - h) / 2,
+                               width: w, height: h)
+            view.prompt(live ? "Click the target in the live preview." : "Click the target in this snapshot.")
+        }
+        view.needsDisplay = true
+        // At most one frame in flight. A screen must never show a repeating image.
+        if live {
+            refresh = Timer.scheduledTimer(timeInterval: 0.085, target: self, selector: #selector(requestPicture),
+                                           userInfo: nil, repeats: false)
+        }
     }
 
     @objc func arm() {
         guard pending == nil, panels.isEmpty else { return }
-        updateLayout()
+        layout = displays()
+        matches = monitor ? layout.filter { fits($0.frame) } : []
         guard !layout.isEmpty else {
             feedback("No display")
             return
         }
+        let anchor = layout.first { $0.frame == bar.screen?.frame } ?? layout[0]
         bar.orderOut(nil)
         for display in layout {
             let panel = makePanel()
@@ -301,33 +335,23 @@ final class Guide: NSObject {
             panel.contentView = view
             panels.append(panel)
         }
-        instruct()
-        for panel in panels { panel.orderFrontRegardless() }
-    }
-
-    private func instruct() {
         for view in views {
-            if !matches.isEmpty {
-                // Shield the other displays too, so a stray click near the
-                // hidden bar cannot activate the app underneath it.
-                if matches.contains(view.screen) {
-                    view.area = view.bounds
-                    view.prompt(matches.count == 1 ? "Click a target on this shared display."
-                        : "Several displays fit. Click a target only on the one shared in Chrome.")
-                } else {
-                    view.prompt("Look for the yellow border on the display shared in Chrome.")
-                }
+            if matches.contains(view.screen) {
+                view.area = view.bounds
+                view.prompt(matches.count == 1 ? "Click a target on this shared display."
+                    : "Several displays fit. Click a target only on the one shared in Chrome.")
+            } else if matches.isEmpty && view.screen == anchor {
+                preview = view
+                view.preview = true
+                view.prompt("Loading the shared picture…")
             } else {
-                view.area = alignment?.display == view.screen ? alignment?.area : nil
-                if view.area != nil {
-                    view.prompt("Check the border, then click a target. Drag to redraw.")
-                } else {
-                    view.prompt(tab ? "Shared tab here? Drag around the page, excluding the toolbar."
-                        : "Sharing here? Drag around the entire shared picture.")
-                }
+                // Shield the other displays so a stray click cannot activate an app.
+                view.prompt("Click inside the yellow border on the other display.")
             }
         }
         deadline()
+        for panel in panels { panel.orderFrontRegardless() }
+        requestPicture()
     }
 
     func accepts(_ view: GuideView) -> Bool {
@@ -344,10 +368,14 @@ final class Guide: NSObject {
     func begin(_ view: GuideView, at point: NSPoint, count: Int) {
         guard accepts(view), count == 1, press == nil, view.bounds.contains(point) else { return }
         if view.help.frame.contains(point) {
-            view.moveHelp(toTop: view.help.frame.midY >= view.bounds.midY)
+            if view.preview {
+                closeGuide("Cancelled")
+            } else {
+                view.moveHelp(toTop: view.help.frame.midY >= view.bounds.midY)
+            }
             return
         }
-        guard matches.isEmpty || view.area != nil else { return }
+        guard view.area != nil else { return }
         press = Press(view: view, point: point, at: Date().timeIntervalSince1970 * 1000)
     }
 
@@ -356,39 +384,17 @@ final class Guide: NSObject {
         let a = down.point
         guard down.moved || max(abs(b.x - a.x), abs(b.y - a.y)) > 6 else { return }
         press?.moved = true
-        guard matches.isEmpty else { return }
-        if alignment != nil {
-            alignment = nil
-            instruct()
-        }
-        view.drag = NSRect(x: min(a.x, b.x), y: min(a.y, b.y), width: abs(b.x - a.x), height: abs(b.y - a.y))
-        view.needsDisplay = true
     }
 
     func end(_ view: GuideView, at point: NSPoint) {
         guard accepts(view), press != nil else { return }
-        defer {
-            press?.view.drag = nil
-            press?.view.needsDisplay = true
-            press = nil
-        }
+        defer { press = nil }
         move(view, to: point)
         guard let down = press, down.view === view else { return }
-        if matches.isEmpty && (down.moved || view.area == nil) {
-            guard let rect = view.drag, view.bounds.contains(rect),
-                  min(rect.width, rect.height) >= 40, fits(rect) else {
-                view.prompt("Shape differs. Drag around the full picture on one display.")
-                deadline()
-                return
-            }
-            alignment = (view.screen, rect)
-            instruct()
-            return
-        }
         let a = down.point
         guard !down.moved, let box = view.area, box.contains(a), box.contains(point),
               Date().timeIntervalSince1970 * 1000 - down.at < 1000 else {
-            view.prompt("Click once inside the yellow border on the shared display.")
+            view.prompt("Click once inside the yellow border.")
             deadline()
             return
         }
@@ -402,9 +408,9 @@ final class Guide: NSObject {
             setTheme(theme)
         } else if let frame = message["frame"] as? [Int] {
             size = frame
-            alignment = nil
-            updateLayout()
             closeGuide("Size changed")
+        } else if let serial = message["preview"] as? Int, let jpeg = message["jpeg"] as? String {
+            picture(serial, jpeg: jpeg)
         } else if let reply = message["reply"] as? String {
             if expiredReplies > 0 {
                 expiredReplies -= 1

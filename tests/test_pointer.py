@@ -152,7 +152,7 @@ assert json.loads(input())["reply"] == "t"
                     thread.join(2)
                     self.fail("Panel failed to stop")
                 start, panel, mark, stamp, stop = map(json.loads, handler.wfile.getvalue().splitlines())
-                self.assertEqual(start["ready"], "screen" if platform == "darwin" else "time")
+                self.assertEqual(start["ready"], "screen" if platform == "darwin" else "preview")
                 self.assertEqual(panel, {"panel": True})
                 self.assertEqual((mark["x"], mark["y"], mark["aligned"]), (.25, .75, [640, 480]))
                 self.assertNotIn("x", stamp)

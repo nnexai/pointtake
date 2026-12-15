@@ -37,18 +37,34 @@ function preview(c, visible) {
 }
 
 function markHint(c) {
-  const guidance = c.mode === 'screen' ? 'Check the border and click only on the shared display.' :
-    'If prompted, drag around only ' + (c.tab ? 'the shared page without the toolbar' : 'the shared picture') +
-    ', then click your target.';
   $('float').hidden = c.panel !== false || !window.documentPictureInPicture;
   if (c.panel) {
-    $('hint').textContent = 'Use Mark from any display. ' + guidance;
+    $('hint').textContent = 'Choose Mark on the floating bar, then click a target inside the yellow border.';
   } else if (!$('float').hidden && !c.previewByDefault) {
     $('hint').textContent = 'Choose Float controls and drag the window to another display. Show the preview to mark targets.';
   } else {
     $('hint').textContent = 'Click the shared picture to mark a target.' +
       ($('float').hidden ? '' : ' Use Float controls to keep the preview on top.');
   }
+}
+
+// Answer one request at a time from the temporary native guide. This is the
+// already shared stream, even if Pointtake itself is on another workspace.
+async function guidePicture(c, track, serial) {
+  let jpeg;
+  try {
+    if (!track.muted && video.readyState >= 2 && video.srcObject === c.screen) {
+      const canvas = c.canvas ??= document.createElement('canvas');
+      if (canvas.width !== video.videoWidth) canvas.width = video.videoWidth;
+      if (canvas.height !== video.videoHeight) canvas.height = video.videoHeight;
+      canvas.getContext('2d').drawImage(video, 0, 0);
+      jpeg = await new Promise(resolve => canvas.toBlob(resolve, 'image/jpeg', 0.9));
+    }
+  } catch {
+    // An empty reply dismisses the guide without interrupting capture.
+  }
+  if (c.stopping || !c.panel || track.readyState !== 'live') return;
+  await api(c.take.id + '/preview/' + serial, jpeg || '').catch(() => {});
 }
 
 async function listen(c, idle) {
@@ -69,14 +85,14 @@ async function listen(c, idle) {
       size = [video.videoWidth, video.videoHeight];
       if (c.panel) updateBounds();
       c.resized = true;
-      if (c.mode) markHint(c);
     }
   };
   video.addEventListener('resize', resized);
   try {
     const response = await fetch(base + c.take.id + '/points', {
       method: 'POST', signal: controller.signal,
-      body: JSON.stringify({frame: size, started: c.epoch, locate, tab: c.tab, monitor: c.monitor})
+      body: JSON.stringify({frame: size, started: c.epoch, locate, tab: c.tab,
+        window: c.surface === 'window', monitor: c.monitor})
     });
     if (!response.ok) return;
     const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
@@ -87,8 +103,13 @@ async function listen(c, idle) {
       const lines = (buffer + value).split('\n');
       buffer = lines.pop();
       for (const line of lines) {
-        const {ready, at, x, y, token, panel, aligned, stop: stopRequested} = JSON.parse(line);
+        const {ready, at, x, y, token, panel, aligned, preview, stop: stopRequested} = JSON.parse(line);
         if (stopRequested) return stop(c);
+        if (preview) {
+          resized();
+          guidePicture(c, track, preview);
+          continue;
+        }
         if (panel !== undefined) {
           c.panel = panel;
           if (panel && c.resized) updateBounds();
@@ -99,11 +120,7 @@ async function listen(c, idle) {
           markHint(c);
           continue;
         }
-        if (ready) {
-          c.mode = ready;
-          markHint(c);
-          continue;
-        }
+        if (ready) continue;
         const ms = at - c.epoch;
         if (track.readyState !== 'live' || c.stopping) continue;
         if (track.muted || ms < 0 || Math.abs(ms - (performance.now() - c.start)) > 1500) {
@@ -121,7 +138,6 @@ async function listen(c, idle) {
     // The desktop control is optional. Losing it must never interrupt the recording.
   } finally {
     controller.abort();
-    c.mode = null;
     video.removeEventListener('resize', resized);
     if (capture === c && !c.stopping) {
       c.panel = false;
@@ -291,7 +307,7 @@ async function record(preferred) {
       audio: false, selfBrowserSurface: 'exclude', surfaceSwitching: 'exclude', monitorTypeSurfaces: 'include'
     };
     if (c.park && window.CaptureController?.prototype.setFocusBehavior) {
-      // niri will only move the verified, focused Pointtake app window.
+      // Keep focus with Pointtake while niri verifies the recorder window.
       options.controller = new CaptureController();
       options.controller.setFocusBehavior('focus-capturing-application');
     }

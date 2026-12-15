@@ -248,7 +248,11 @@ def check(root, page):
                   track.dispatchEvent(new Event('ended'));
                 }""")
             else:
-                mini.click("#stop")
+                # Stop closes its own PiP window synchronously. Check that the
+                # button can be clicked, then dispatch from the surviving page
+                # so the browser can't close Playwright's target mid-command.
+                mini.locator("#stop").click(trial=True)
+                page.evaluate("capture.mini.document.getElementById('stop').click()")
             page.wait_for_selector("#newTake:enabled")
             assert page.evaluate("streams.every(s => !s.active)") and mini.is_closed()
             expect(page.locator("#status")).to_have_text("Replay")

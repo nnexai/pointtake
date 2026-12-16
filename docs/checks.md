@@ -83,3 +83,5 @@ swiftc macos/Guide.swift tests/macos/main.swift -o "$build/check-controls"
 ```
 
 MacBook permissions and picker behavior, physical microphones and multiple physical displays still need hardware checks. The [original macOS patch report](https://github.com/nnexai/pointtake/issues/1) describes separate Apple Silicon tests of that version.
+
+For [macOS shortcuts](controls.md#global-keyboard-shortcuts), Chrome tests simulate the trusted start key, cancel the picker, then choose a different source and stop in replayable form. The AppKit test arms the guide over its command channel. Physical global key delivery, focus switching and Accessibility setup still need manual verification. The [shortcut patch report](https://github.com/nnexai/pointtake/issues/2) covers the original helper on Apple Silicon.

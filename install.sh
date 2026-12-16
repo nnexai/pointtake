@@ -30,6 +30,7 @@ PY
 
 if [ "$os" = Darwin ]; then
     swiftc -O macos/Guide.swift macos/main.swift -o "$tmp/pointtake-mark"
+    swiftc -O macos/shortcut-key.swift -o "$tmp/pointtake-start-key"
 fi
 if [ "$os" = Darwin ] && cli=$(command -v whisper-cli); then
     if [ "$cli" != "$app/whisper-cli" ]; then
@@ -64,14 +65,16 @@ if [ "$(uname -s)" = Darwin ]; then
 else
     python=/usr/bin/python3
 fi
-if [ "${1:-}" = --mark ] || [ "${1:-}" = --mark-time ]; then
+if [ "${1:-}" = --mark ] || [ "${1:-}" = --mark-time ] ||
+   [ "${1:-}" = --mark-mode ] || [ "${1:-}" = --stop-recording ] ||
+   [ "${1:-}" = --start-recording ]; then
     exec "$python" "$HOME/.local/opt/pointtake/pointer.py" "$1"
 fi
 exec python3 "$HOME/.local/opt/pointtake/pointtake.py" "$@"
 LAUNCH
 chmod 755 "$bin/pointtake"
 if [ "$os" = Darwin ]; then
-    install -m 755 "$tmp/pointtake-mark" "$app/"
+    install -m 755 "$tmp/pointtake-mark" "$tmp/pointtake-start-key" "$app/"
     mkdir -p "$HOME/Applications"
     osacompile -o "$HOME/Applications/Pointtake.app" -e 'do shell script "\"$HOME/.local/bin/pointtake\" </dev/null >/dev/null 2>&1 &"'
     echo "Open Pointtake from ~/Applications or Spotlight."

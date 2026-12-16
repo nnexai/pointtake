@@ -215,6 +215,32 @@ def check(root, page):
         assert not list((root / "library").glob("*/info.json"))
         page.evaluate("window.denyMic = false")
 
+        # A trusted desktop start key asks for screen capture, but Chrome's
+        # picker remains authoritative and cancellation starts no recording.
+        shortcut = page.context.new_page()
+        shortcut.add_init_script(SAMPLE)
+        shortcut.add_init_script("""const media = window.matchMedia.bind(window);
+          window.matchMedia = query => query === '(display-mode: standalone)' ? {matches: true} : media(query);""")
+        shortcut.goto(url)
+        expect(shortcut.locator("#record")).to_be_enabled()
+        shortcut.evaluate("window.cancelPicker = true")
+        keys = page.context.new_cdp_session(shortcut)
+        def start_key():
+            for kind in ("keyDown", "keyUp"):
+                keys.send("Input.dispatchKeyEvent", dict(type=kind, key="F20", code="F20",
+                          windowsVirtualKeyCode=131, nativeVirtualKeyCode=90, modifiers=11))
+        start_key()
+        expect(shortcut.locator("#prepare")).to_contain_text("Nothing shared")
+        assert shortcut.evaluate("requested") == "monitor"
+        shortcut.evaluate("window.cancelPicker = false; window.actual = 'browser'")
+        start_key()
+        expect(shortcut.locator("#status")).to_have_text("Recording · Mic")
+        assert shortcut.evaluate("current.surface") == "browser"
+        wait_for(shortcut, "performance.now() - capture.start >= 1200")
+        shortcut.click("#stop")
+        expect(shortcut.locator("#status")).to_have_text("Replay")
+        shortcut.close()
+
         for source, actual in [("browser", "browser"), ("window", "window"),
                                ("browser", None), ("monitor", "monitor"), ("window", "monitor")]:
             streams = page.evaluate("streams.length")

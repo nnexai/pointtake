@@ -21,7 +21,18 @@ The bar floats across Spaces. Drag its background to park it wherever you like. 
 
 When marking directly on a display, click the instructions to move them to the opposite edge. In a preview the instructions are above the picture. Click them to cancel.
 
-For a keyboard shortcut, create a **Run Shell Script** action in Shortcuts with `~/.local/bin/pointtake --mark-time` and assign a key combination. It saves the time only.
+### Global keyboard shortcuts
+
+In macOS Shortcuts, create a shortcut with **Run Shell Script** for each action you want. Paste one command below and use **Add Keyboard Shortcut** in the shortcut details. You can also use a window manager that runs shell commands. Pointtake leaves key assignments to you.
+
+| Command | Action |
+| --- | --- |
+| `~/.local/bin/pointtake --mark-mode` | Open the guide from another app. Click to mark or right-click to cancel without saving a cue. |
+| `~/.local/bin/pointtake --mark-time` | Save the current time without opening the guide. |
+| `~/.local/bin/pointtake --stop-recording` | Stop and save from another app. Wait for **Replay** before closing Pointtake. |
+| `~/.local/bin/pointtake --start-recording` | Open Chrome’s picker with Entire Screen preferred. Choose any source or cancel. |
+
+For **Start** only, open one Pointtake Chrome app window and focus it first, manually or with your shortcut tool. Allow the recorder under **System Settings → Privacy & Security → Accessibility**. The helper sends Control–Option–Shift–F20 to Chrome after checking the focused window title. If your shortcut tool takes focus, switch back to Pointtake before running the command. Chrome still requires you to approve sharing.
 
 ## niri
 

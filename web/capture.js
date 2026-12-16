@@ -373,6 +373,16 @@ async function record(preferred) {
   }
 }
 
+// A desktop shortcut can focus this window and send a trusted key event. Chrome
+// still asks the user to select a source before capture starts.
+window.addEventListener('keydown', event => {
+  if (standalone && event.isTrusted && !event.repeat && event.code === 'F20' &&
+      event.ctrlKey && event.altKey && event.shiftKey && !event.metaKey && !busy && !capture) {
+    event.preventDefault();
+    record('monitor');
+  }
+});
+
 for (const button of sourceButtons) button.onclick = () => record(button.dataset.surface);
 $('stop').onclick = () => stop(capture);
 $('saveTime').onclick = () => saveTime(capture);

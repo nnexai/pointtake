@@ -329,7 +329,16 @@ def serve(handler, path, request, take=None):
                         event = json.loads(client.makefile("rb").readline(512))
                         if select.select([handler.connection], [], [], 0)[0]:
                             return
-                        client.sendall(relay(event, send, source))
+                        if sys.platform == "darwin" and event == {"command": "arm"}:
+                            if panel:
+                                panel.send(b'{"arm":true}')
+                            client.sendall(b"a" if panel else b"?")
+                        elif sys.platform == "darwin" and event == {"command": "stop"}:
+                            send({"stop": True})
+                            client.sendall(b"s")
+                            return
+                        else:
+                            client.sendall(relay(event, send, source))
                     except (OSError, ValueError):
                         continue
         finally:
@@ -337,6 +346,41 @@ def serve(handler, path, request, take=None):
             panels.pop(take, None)
             if panel:
                 panel.close()
+
+
+def start_recording(root):
+    from http.client import HTTPConnection, HTTPException
+
+    # Keep the capability on loopback, even with a system proxy or stale lock.
+    try:
+        address = (root / "server.lock").read_text().strip()
+        match = re.fullmatch(r"http://127[.]0[.]0[.]1:([0-9]{1,5})/#([A-Za-z0-9_-]+)", address)
+        if not match or not 0 < int(match[1]) <= 65535:
+            raise Refused("Open Pointtake before starting a recording.")
+        connection = HTTPConnection("127.0.0.1", int(match[1]), timeout=3)
+        try:
+            connection.request("POST", f"/{match[2]}/start-key", b"",
+                               {"Origin": address.split("/#")[0]})
+            with connection.getresponse() as response:
+                if response.status == 409:
+                    raise Refused("A recording is already active.")
+                if response.status != 200:
+                    raise Refused("Focus Pointtake and check macOS Accessibility permission.")
+        finally:
+            connection.close()
+    except (OSError, HTTPException) as exc:
+        raise Refused("Open Pointtake and focus its Chrome app window first.") from exc
+
+
+def control(path, command):
+    with socket.socket(socket.AF_UNIX) as client:
+        client.settimeout(2)
+        client.connect(str(path))
+        hello = json.loads(client.makefile("rb").readline(512))
+        if not isinstance(hello, dict):
+            raise Refused("Old server. Finish recording, restart the server and reload Pointtake.")
+        client.sendall(json.dumps({"command": command}).encode() + b"\n")
+        return client.recv(1) == (b"a" if command == "arm" else b"s")
 
 
 def mark(path, time_only=False):
@@ -475,7 +519,16 @@ def main():
     os.environ["GSK_RENDERER"] = "cairo"
     root = Path(os.environ.get("POINTTAKE_HOME", Path.home() / ".local/share/pointtake"))
     try:
-        if mark(root / "pointer.sock", "--mark-time" in sys.argv):
+        action = sys.argv[1] if len(sys.argv) > 1 else None
+        if action in ("--start-recording", "--mark-mode", "--stop-recording"):
+            if sys.platform != "darwin":
+                raise Refused(f"{action} is available only on macOS.")
+            if action == "--start-recording":
+                start_recording(root)
+            elif not control(root / "pointer.sock", "arm" if action == "--mark-mode" else "stop"):
+                raise Refused("Command unconfirmed. Check the floating controls.")
+            return 0
+        elif mark(root / "pointer.sock", "--mark-time" in sys.argv):
             return 0
         message = "No confirmation. Check Marks, focus the source and hold still or click the preview."
     except TimeSaved as exc:

@@ -404,7 +404,9 @@ final class Guide: NSObject {
     }
 
     func receive(_ message: [String: Any]) {
-        if let theme = message["theme"] as? String {
+        if message["arm"] as? Bool == true {
+            arm()
+        } else if let theme = message["theme"] as? String {
             setTheme(theme)
         } else if let frame = message["frame"] as? [Int] {
             size = frame

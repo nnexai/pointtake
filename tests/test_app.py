@@ -112,6 +112,23 @@ class LocalServerTests(unittest.TestCase):
             self.request(path, take["owner"])
         self.assertIn(b"getDisplayMedia", self.request("/capture.js"))
 
+    def test_start_shortcut_requires_idle_local_recorder(self):
+        with patch.object(app, "ACTIVE", {}), patch.object(app.sys, "platform", "darwin"), \
+                patch.object(app.subprocess, "run") as run:
+            self.request("/test/start-key", "", 403, Origin="http://example.org")
+            lock = self.root / "server.lock"
+            lock.write_text("https://example.org/#test")
+            with self.assertRaises(app.pointer.Refused):
+                app.pointer.start_recording(self.root)
+            lock.write_text(f"http://{self.server.host}/#test")
+            app.pointer.start_recording(self.root)
+            run.assert_called_once()
+            take = json.loads(self.request("/test/new", "window"))
+            with self.assertRaisesRegex(app.pointer.Refused, "already active"):
+                app.pointer.start_recording(self.root)
+            self.request("/test/" + take["id"] + "/release", take["owner"])
+            self.assertEqual(run.call_count, 1)
+
     def test_move_requires_current_recording_owner(self):
         take = json.loads(self.request("/test/new", b"record"))
         path = "/test/" + take["id"]

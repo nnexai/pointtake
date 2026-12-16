@@ -160,6 +160,57 @@ assert json.loads(input())["reply"] == "t"
                 self.assertFalse(path.exists())
                 self.assertNotIn("sample", pointer.panels)
 
+    def test_mac_commands_never_mark_on_linux(self):
+        with patch.object(pointer.sys, "platform", "linux"), patch.object(pointer, "notify"), \
+                patch.object(pointer, "mark") as mark:
+            for flag in ("--start-recording", "--mark-mode", "--stop-recording"):
+                with patch.object(pointer.sys, "argv", ["pointtake", flag]):
+                    self.assertEqual(pointer.main(), 1)
+            mark.assert_not_called()
+
+    def test_mac_shortcuts_arm_without_marking_and_stop(self):
+        helper = '''#!/usr/bin/env python3
+import json, sys
+json.loads(input())
+print("ready", flush=True)
+assert json.loads(input()) == {"arm": True}
+print("ready", flush=True)
+sys.stdin.read()
+'''
+        panel_ready = threading.Event()
+        class Recorder(BytesIO):
+            def write(self, data):
+                if json.loads(data) == {"panel": True}:
+                    panel_ready.set()
+                return super().write(data)
+
+        left, right = socket.socketpair()
+        with left, right, tempfile.TemporaryDirectory() as tmp, \
+                patch.object(pointer.sys, "platform", "darwin"), \
+                patch.object(pointer, "__file__", str(Path(tmp) / "pointer.py")):
+            script = Path(tmp) / "pointtake-mark"
+            script.write_text(helper)
+            script.chmod(0o700)
+            path = Path(tmp) / "pointer.sock"
+            handler = Mock(wfile=Recorder(), connection=left)
+            thread = threading.Thread(target=pointer.serve,
+                                      args=(handler, path, {"locate": False, "frame": [640, 480]}, "sample"))
+            thread.start()
+            try:
+                self.assertTrue(panel_ready.wait(2))
+                self.assertTrue(pointer.control(path, "arm"))
+                self.assertTrue(pointer.control(path, "stop"))
+            finally:
+                thread.join(3)
+                if thread.is_alive():
+                    right.close()
+                    thread.join(2)
+            self.assertFalse(thread.is_alive())
+            events = list(map(json.loads, handler.wfile.getvalue().splitlines()))
+            self.assertEqual(events[-1], {"stop": True})
+            self.assertFalse(any("at" in event for event in events))
+            self.assertFalse(path.exists())
+
     def test_shortcut_relay_and_lifetime(self):
         ready = threading.Event()
         class Recorder(BytesIO):

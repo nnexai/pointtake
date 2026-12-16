@@ -323,6 +323,12 @@ class Handler(BaseHTTPRequestHandler):
                     return self.reply({}, 409)
                 pointer.preview(preview[1], int(preview[2]), body)
                 return self.reply({})
+            if path == "start-key" and sys.platform == "darwin":
+                if ACTIVE:
+                    return self.reply({}, 409)
+                subprocess.run([str(Path(__file__).resolve().parent / "pointtake-start-key")],
+                               check=True, timeout=2, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                return self.reply({})
             if path == "new":
                 info = {"created": int(time.time() * 1000), "marks": []}
                 # Keep only the surface kind. Never store a tab URL or window title.

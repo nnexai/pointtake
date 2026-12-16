@@ -85,9 +85,9 @@ func checkControls() throws {
         return NSPoint(x: rect.minX + rect.width * 0.25, y: rect.minY + rect.height * 0.75)
     }
 
-    // Exercise the real NSScreen path first, including press (not release) coordinates.
+    // A shortcut arms the same guide as the Mark button without saving a cue.
     let a = NSPoint(x: 100, y: 140), b = NSPoint(x: 420, y: 320)
-    press("Mark")
+    guide.receive(["arm": true])
     let page = try showPreview()
     let destination = target(page)
     // Sample the rendered view at the actual press. AppKit's drawing and

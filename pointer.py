@@ -19,6 +19,26 @@ from pathlib import Path
 from queue import Empty, Queue
 
 
+def refresh_niri_socket():
+    """A long-lived launcher can inherit a dead socket after a desktop restart."""
+    previous = os.environ.get("NIRI_SOCKET")
+    display = os.environ.get("WAYLAND_DISPLAY", "")
+    runtime = os.environ.get("XDG_RUNTIME_DIR", "")
+    if not (previous and runtime and re.fullmatch(r"[\w.-]+", display)):
+        return
+    directory = Path(runtime)
+    if (not directory.is_absolute() or Path(previous).is_socket()
+            or Path(previous).parent != directory):
+        return
+    try:
+        candidates = [p for p in directory.glob(f"niri.{display}.*.sock")
+                      if p.is_socket() and not p.is_symlink() and p.stat().st_uid == os.getuid()]
+    except OSError:
+        return
+    if len(candidates) == 1:
+        os.environ["NIRI_SOCKET"] = str(candidates[0])
+
+
 def niri(*queries):
     # Batch the small snapshot into one round trip. No event subscription.
     with socket.socket(socket.AF_UNIX) as ipc:
@@ -149,7 +169,7 @@ class PanelProcess:
             env = dict(os.environ, GDK_BACKEND="wayland", GSK_RENDERER="cairo")
         # No read-ahead: select must see a stop queued immediately after a mark.
         self.process = subprocess.Popen(command, env=env, stdin=subprocess.PIPE,
-                                        stdout=subprocess.PIPE, bufsize=0)
+                                        stdout=subprocess.PIPE, bufsize=0, start_new_session=True)
         try:
             self.send(json.dumps(options).encode())
         except OSError:
@@ -295,19 +315,22 @@ def serve(handler, path, request, take=None):
                 panel.close()
 
 
+def endpoint(address):
+    # Keep the capability on loopback, even with a system proxy or stale lock.
+    match = re.fullmatch(r"http://127[.]0[.]0[.]1:([0-9]{1,5})/#([A-Za-z0-9_-]+)", address)
+    if not match or not 0 < int(match[1]) <= 65535:
+        raise Refused("Open Pointtake before starting a recording.")
+    return int(match[1]), "/" + match[2] + "/", address.split("/#")[0]
+
+
 def start_recording(root):
     from http.client import HTTPConnection, HTTPException
 
-    # Keep the capability on loopback, even with a system proxy or stale lock.
     try:
-        address = (root / "server.lock").read_text().strip()
-        match = re.fullmatch(r"http://127[.]0[.]0[.]1:([0-9]{1,5})/#([A-Za-z0-9_-]+)", address)
-        if not match or not 0 < int(match[1]) <= 65535:
-            raise Refused("Open Pointtake before starting a recording.")
-        connection = HTTPConnection("127.0.0.1", int(match[1]), timeout=3)
+        port, prefix, origin = endpoint((root / "server.lock").read_text().strip())
+        connection = HTTPConnection("127.0.0.1", port, timeout=3)
         try:
-            connection.request("POST", f"/{match[2]}/start-key", b"",
-                               {"Origin": address.split("/#")[0]})
+            connection.request("POST", prefix + "start-key", b"", {"Origin": origin})
             with connection.getresponse() as response:
                 if response.status == 409:
                     raise Refused("A recording is already active.")

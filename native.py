@@ -4,10 +4,11 @@ All interaction is scoped to this recording. On EOF or loss of the controlling
 window we close the source and still try to finalize any complete chunks.
 """
 import json
-import os
 import math
+import os
 import platform
 import select
+import shutil
 import socket
 import subprocess
 import sys
@@ -20,6 +21,15 @@ import annotations
 import pointer
 
 APP = Path(__file__).resolve().parent
+
+HELP = {
+    "niri": "Check the niri session and install the system recording dependencies in the Linux setup guide.",
+    "macos": "Use macOS 15.2 or newer and install with the macOS 15.2 SDK or newer.",
+    "chrome": "System recording needs niri on Wayland or macOS 15.2+. Chrome recording is available separately.",
+    "portal": "Check the screen sharing portal. System recording needs pointer metadata.",
+    "stale": "The screen sharing portal reports no sources. Close any shares and file pickers, then sign out "
+             "and back in or restart xdg-desktop-portal.service for your user.",
+}
 
 
 @lru_cache
@@ -42,6 +52,57 @@ def command():
     return []
 
 
+def status():
+    """Probe the desktop at launch, without requesting a stream or microphone."""
+    cmd = command()
+    if not cmd:
+        if sys.platform == "darwin":
+            return "macos"
+        return "niri" if os.environ.get("NIRI_SOCKET") else "chrome"
+    if sys.platform == "darwin":
+        return "ready"
+    try:
+        probe = subprocess.run([*cmd, "--portal"], timeout=6, stdout=subprocess.DEVNULL,
+                               stderr=subprocess.DEVNULL)
+        if probe.returncode == 0:
+            return "ready"
+        if probe.returncode == 2:
+            return "stale"
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return "portal"
+
+
+def has_panel():
+    if sys.platform == "darwin":
+        return os.access(APP / "pointtake-mark", os.X_OK)
+    if not os.environ.get("WAYLAND_DISPLAY") or not os.environ.get("NIRI_SOCKET"):
+        return False
+    try:
+        return subprocess.run(
+            ["/usr/bin/python3", APP / "controls.py", "--check"], timeout=4,
+            env=dict(os.environ, GDK_BACKEND="wayland"), stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def diagnostics():
+    """Local setup check. Never open a picker, recording, mic or browser."""
+    pointer.refresh_niri_socket()
+    state = status()
+    panel = has_panel()
+    result = dict(desktop=state, controls=panel, shortcut=pointer.instructions(),
+                  ffmpeg=bool(shutil.which("ffmpeg")), ffprobe=bool(shutil.which("ffprobe")),
+                  transcription=os.access(APP / "whisper-cli", os.X_OK) and (APP / "ggml-small.bin").is_file(),
+                  tab_helper=(APP / "web/tab-helper/manifest.json").is_file())
+    if state != "ready":
+        result["help"] = HELP[state]
+    elif not panel:
+        result["help"] = "Floating controls are unavailable. Check the installation and desktop dependencies."
+    return result
+
+
 def cast(node):
     """Match the portal node to its compositor cast, never a title or focus guess."""
     try:
@@ -58,7 +119,7 @@ class Session:
         self.emit, self.save, self.connection = send, save, connection
         self.sock = folder.parent / "pointer.sock"
         self.worker = self.panel = self.track = self.source = None
-        self.started = self.last_status = 0
+        self.started = self.last_status = self.last_sound = 0
         self.stopping = self.panel_ready = self.cancelled = False
         self.error = None
         self.frames = deque()
@@ -115,13 +176,18 @@ class Session:
         elif self.track:
             ms, size, point = data["ms"], data["size"], data["cursor"]
             self.track.append(ms, size, point)
+            level = data.get("level", 0)
+            if level >= .005:
+                self.last_sound = ms
+            quiet = ms - self.last_sound >= 8000
             # The panel only needs the source's native bounds and the local
             # pointer, never a copy of the user's screen.
-            self.latest = dict(sample=ms, size=size, cursor=point, rect=data.get("rect"))
+            self.latest = dict(sample=ms, size=size, cursor=point, rect=data.get("rect"),
+                               level=level, quiet=quiet)
             if self.panel_ready:
                 self.panel_send(**self.latest)
             if ms - self.last_status >= 250:
-                self.send(dict(elapsed=ms, level=data.get("level", 0), panel=self.panel_ready))
+                self.send(dict(elapsed=ms, level=level, quiet=quiet, panel=self.panel_ready))
                 self.last_status = ms
 
     def ingest(self):
@@ -202,6 +268,7 @@ class Session:
         msg = json.loads(client.makefile("rb").readline(512))
         if msg == {"command": "stop"}:
             self.stopping = True
+            self.cancelled = not self.started
             reply = "s"
         elif msg == {"command": "arm"}:
             reply = "a" if self.panel_ready and self.panel_send(arm=True) else "?"
@@ -220,7 +287,8 @@ class Session:
             try:
                 listener.listen(4)
                 self.worker = subprocess.Popen([*command(), self.surface], cwd=self.folder,
-                                               stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0)
+                                               stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0,
+                                               start_new_session=True)
                 while not self.stopping:
                     watch = [listener, self.worker.stdout, self.connection]
                     if self.panel:
@@ -268,3 +336,77 @@ class Session:
                             pass
                     if self.worker.returncode and not self.error:
                         self.error = "Recording interrupted. Check screen and microphone permissions."
+
+
+def record(url, options):
+    """Desktop-only recording for a terminal, app menu or shortcut."""
+    from http.client import HTTPConnection, HTTPException
+    import signal
+
+    port, prefix, origin = pointer.endpoint(url)
+    surface = "monitor" if options.surface == "screen" else "window"
+    client = HTTPConnection("127.0.0.1", port, timeout=10)
+    take = None
+
+    def interrupt(*_):
+        if not take:
+            raise KeyboardInterrupt
+        # Send stop through the same endpoint as the app and continue reading
+        # until the media file has been indexed and the last drawing flushed.
+        stop = HTTPConnection("127.0.0.1", port, timeout=2)
+        try:
+            stop.request("POST", prefix + take + "/desktop/stop", b"", {"Origin": origin})
+            stop.getresponse().close()
+        finally:
+            stop.close()
+
+    previous = signal.signal(signal.SIGINT, interrupt)
+    try:
+        client.connect()
+        client.sock.settimeout(None)
+        client.request("POST", prefix + "desktop/" + surface, b"", {"Origin": origin})
+        with client.getresponse() as response:
+            if response.status == 503:
+                raise ValueError(json.load(response)["error"])
+            if response.status != 200:
+                raise ValueError("Check system capture support and stop any other recording first.")
+            print("Choose a source in the system picker. Stop with the floating bar or Ctrl+C.",
+                  file=sys.stderr, flush=True)
+            warned = False
+            for line in response:
+                packet = json.loads(line)
+                if "started" in packet:
+                    take = packet["id"]
+                    print("Recording with microphone.", file=sys.stderr, flush=True)
+                if packet.get("quiet") and not warned:
+                    print("Microphone quiet. If you're speaking, check your input device.",
+                          file=sys.stderr, flush=True)
+                    warned = True
+                if "finished" not in packet:
+                    continue
+                if packet.get("error"):
+                    raise ValueError(packet["error"])
+                if packet.get("cancelled"):
+                    return {"cancelled": True}
+                if take and packet["finished"] == take:
+                    break
+            else:
+                raise ValueError("Recording interrupted. Check the local library.")
+    except KeyboardInterrupt:
+        return {"cancelled": True}
+    except HTTPException as exc:
+        raise ValueError("Cannot reach the local recorder. Restart Pointtake.") from exc
+    finally:
+        signal.signal(signal.SIGINT, previous)
+        client.close()
+    command = f"pointtake context {take}"
+    result = {"take": take, "context": command}
+    if options.copy:
+        try:
+            subprocess.run(["pbcopy" if sys.platform == "darwin" else "wl-copy"], input=command.encode(),
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True, timeout=3)
+            result["copied"] = True
+        except (OSError, subprocess.SubprocessError):
+            result["copied"] = False
+            print("Clipboard unavailable. The command is in the result.", file=sys.stderr)
+    return result

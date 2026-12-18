@@ -9,10 +9,10 @@ function enqueue(c, action, data) {
   });
 }
 
-function addMark(c, ms, x, y, token, strokes) {
+function addMark(c, ms, x, y, token, strokes, viewport) {
   const mark = x === undefined ? {ms: Math.round(ms), kind: 'frame'} : {ms: Math.round(ms), x, y, strokes};
   c.take.marks.push(mark);
-  enqueue(c, 'mark', JSON.stringify({...mark, token}));
+  enqueue(c, 'mark', JSON.stringify({...mark, token, viewport}));
   listMarks();
 }
 
@@ -24,17 +24,18 @@ function saveTime(c) {
 async function showBinding(c) {
   const keys = await api('binding').catch(() => '');
   if (c !== capture || c.stopping) return;
-  $('shortcut').hidden = !keys;
-  $('shortcut').textContent = 'Optional shortcut · ' + keys;
+  $('shortcut').hidden = !keys || !(c.native || c.linked);
+  $('shortcut').textContent = keys;
 }
 
 function markHint(c) {
   $('float').hidden = c.panel !== false || !window.documentPictureInPicture;
   $('drawLive').hidden = !c.linked;
+  $('shortcut').hidden = !c.linked || !$('shortcut').textContent;
   $('shieldHint').textContent = c.linked ? 'Hover and use the mark shortcut, or choose Mark or draw.' :
     c.tab ? 'Click the Pointtake extension in the shared tab to mark or draw there.' :
-    'Save frame keeps any moment. Choose system capture for in-place drawing on supported desktops.';
-  $('hint').textContent = 'Save frame keeps the whole picture with the narration.';
+    'Chrome is recording the full video. In-place drawing on windows and screens needs system capture.';
+  $('hint').textContent = 'Save frame keeps the current picture with the narration.';
 }
 
 async function* messages(response) {
@@ -155,13 +156,14 @@ async function floatControls(c) {
 }
 
 function release(c) {
-  c.detach?.();
+  if (!c.drain) c.detach?.();
   c.pointer?.abort();
   for (const stream of [c.screen, c.mic]) stream?.getTracks().forEach(t => t.stop());
   c.context?.close();
   c.mini?.close();
   $('stage').classList.remove('live', 'covered');
   $('drawLive').hidden = $('shield').hidden = $('liveTools').hidden = $('meter').hidden = true;
+  $('quiet').hidden = $('abortSetup').hidden = true;
   $('aside').hidden = $('asideHelp').hidden = true;
 }
 
@@ -170,12 +172,17 @@ function stop(c) {
   c.stopping = true;
   $('status').textContent = 'Saving…';
   if (c.native) return desktopAction(c, 'stop');
+  // End the streams immediately. A last drawing can still be in transit
+  // between the source tab and the recorder during the grouping delay.
+  c.drain = c.flushTab?.();
   if (c.recorder?.state === 'recording') c.recorder.stop();
   release(c);
 }
 
 async function finish(c) {
   stop(c);
+  await c.drain;
+  c.detach?.();
   await c.pending;
   try {
     await api(c.take.id + (c.failed ? '/release' : '/finish'), c.take.owner);
@@ -202,15 +209,27 @@ async function desktopRecord(c, surface) {
   c.native = true;
   c.pointer = new AbortController();
   $('prepare').textContent = 'Choose the ' + (surface === 'window' ? 'window' : 'screen') + ' in the system picker…';
+  $('abortSetup').hidden = false;
+  $('abortSetup').onclick = () => {
+    if (capture !== c || c.take) return;
+    c.cancelled = true;
+    c.pointer.abort();
+  };
   let result;
   try {
     const response = await fetch(base + 'desktop/' + surface, {method: 'POST', signal: c.pointer.signal});
+    if (response.status === 503) {
+      result = await response.json();
+      await checkCapture();
+      return;
+    }
     for await (const event of messages(response)) {
       if ('finished' in event) {
         result = event;
         break;
       }
       if (event.started) {
+        $('abortSetup').hidden = true;
         c.take = {id: event.id, owner: event.owner, surface: event.surface, marks: [], native: true};
         c.epoch = event.started;
         c.start = performance.now() - (Date.now() - c.epoch);
@@ -218,9 +237,9 @@ async function desktopRecord(c, surface) {
         $('float').hidden = true;
         $('stage').classList.add('covered');
         $('shield').hidden = false;
-        $('shieldHint').textContent = 'Stay on the shared app. Hover and use the mark shortcut to keep a point.';
+        $('shieldHint').textContent = 'Hover and use the shortcut to mark a point. Choose Mark to click or draw directly on your share.';
         $('status').textContent = 'Recording · Mic';
-        $('hint').textContent = 'Save frame keeps the whole picture. Click or drag in Mark mode to annotate.';
+        $('hint').textContent = 'Save frame keeps the current picture with the narration.';
         showBinding(c);
       }
       if ('panel' in event && c.panel !== event.panel) {
@@ -238,6 +257,7 @@ async function desktopRecord(c, surface) {
       if ('elapsed' in event) {
         $('clock').textContent = time(event.elapsed);
         $('meter').value = event.level;
+        $('quiet').hidden = !event.quiet;
       }
     }
   } catch {
@@ -246,21 +266,21 @@ async function desktopRecord(c, surface) {
     release(c);
     capture = null;
     await libraryView(result?.finished);
-    if (result?.cancelled) $('prepare').textContent = 'Nothing shared. Choose a source when you’re ready.';
+    if (c.cancelled || result?.cancelled) $('prepare').textContent = 'Nothing shared. Choose a source when you’re ready.';
     else if (!result || result.error) {
       error(result?.error || 'System recorder unavailable. Check for another recording or try Chrome capture.');
     }
   }
 }
 
-async function record(preferred) {
+async function record(preferred, chromePicker = false) {
   if (busy || capture) return;
   lock(true);
   error();
   $('notice').hidden = true;
   video.pause();
   const c = capture = {pending: Promise.resolve(), park: !$('parkOption').hidden && $('park').checked};
-  if (preferred !== 'browser' && !$('desktopOption').hidden && $('desktop').checked) {
+  if (!chromePicker && preferred !== 'browser' && !$('desktopOption').hidden && $('desktop').checked) {
     return desktopRecord(c, preferred);
   }
   try {
@@ -342,7 +362,7 @@ window.addEventListener('keydown', event => {
   if (standalone && event.isTrusted && !event.repeat && event.code === 'F20' &&
       event.ctrlKey && event.altKey && event.shiftKey && !event.metaKey && !busy && !capture) {
     event.preventDefault();
-    record('monitor');
+    record('monitor', true);
   }
 });
 
@@ -355,6 +375,45 @@ $('aside').onclick = () => moveAside(capture);
 window.addEventListener('focus', () => { if (capture?.take) showBinding(capture); });
 window.onbeforeunload = e => { if (capture) e.preventDefault(); };
 window.addEventListener('pagehide', () => { if (capture?.native) capture.pointer.abort(); else if (capture) stop(capture); });
+function configureCapture({status, helper, help}) {
+  if (helper) $('helperPath').textContent = helper;
+  const ready = status === 'ready';
+  $('desktopOption').hidden = !ready;
+  $('repair').hidden = status !== 'stale';
+  $('repairHelp').textContent = help || '';
+  $('desktopHelp').hidden = status === 'stale' || (!ready && !help);
+  $('desktopHelp').textContent = ready ?
+    'For a browser window with in-place drawing, choose App window. No extension needed.' : help || '';
+  $('desktop').onchange = () => {
+    const system = ready && $('desktop').checked;
+    $('windowHint').textContent = system ? 'Point and draw on any app, including a browser window.' :
+      'One window, including its title bar and controls.';
+    $('captureNote').hidden = system;
+    $('captureNote').textContent = status === 'stale' ?
+      'The system picker reports no sources. You can still record a Chrome tab.' :
+      'Chrome capture saves whole frames for windows and screens. You can draw during replay.';
+  };
+  $('desktop').onchange();
+}
+
+async function checkCapture() {
+  const info = await api('desktop').catch(() => ({}));
+  configureCapture(info);
+  return info.status === 'ready';
+}
+
+$('recheck').onclick = async () => {
+  $('recheck').disabled = true;
+  $('recheckResult').textContent = 'Checking…';
+  const ready = await checkCapture();
+  $('recheckResult').textContent = ready ? '' : 'The picker is still unavailable.';
+  if (ready && !capture) {
+    $('prepare').textContent = 'System capture is ready. Choose what to share.';
+    sourceButtons[1].focus();
+  }
+  $('recheck').disabled = false;
+};
+
 setupWindow().catch(() => {});
-api('desktop').then(available => { $('desktopOption').hidden = !available; }).catch(() => {}).finally(() => libraryView());
+checkCapture().finally(() => libraryView());
 syncTheme();

@@ -1,0 +1,189 @@
+"""Queries on generated local metadata. No browser, real media or ASR."""
+import argparse
+import json
+import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
+
+import annotations
+import explore
+import media
+import pointtake
+
+
+class ExplorationTests(unittest.TestCase):
+    def setUp(self):
+        temp = TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.take = self.root / ("d" * 32)
+        self.take.mkdir()
+        (self.take / "take.webm").touch()
+        self.info = dict(created=1723000000, surface="window", marks=[
+            dict(ms=400, x=.1, y=.5), dict(ms=2000),
+            dict(ms=6200, x=.6, y=.1, strokes=[[[.6, .1, 0], [.45, .6, 630]]])])
+        pointtake.save(self.take, self.info)
+        annotations.append_track(self.take, [[125, .1, .2], [2500], [5800, .35, .13]])
+        self.speech = dict(segments=[
+            dict(start_ms=300, end_ms=800, text="Here is the menu", marks=[]),
+            dict(start_ms=6000, end_ms=6800, text="Fix the size", marks=[])],
+            engine="small", requested_engine="small")
+        (self.take / "transcript-1.json").write_text(json.dumps(self.speech))
+        for mock in [patch.object(media, "duration", return_value=10000),
+                     patch.object(media, "frame_times", return_value=[70, 300, 2400, 6200, 7700, 9400]),
+                     patch.object(media, "storyboard", return_value=[]),
+                     patch.object(media, "screenshot", side_effect=lambda _, p, *args, **kwargs: p.touch())]:
+            mock.start()
+            self.addCleanup(mock.stop)
+
+    def query(self, *args):
+        return explore.query(self.root, pointtake.listing, explore.options().parse_args(args))
+
+    def test_times_and_intervals(self):
+        for text, value in [("0", 0), ("15.1", 15100), ("101:03.005", 6063005), ("1:5.09", 65090)]:
+            self.assertEqual(explore.parse_time(text), value)
+        for text in ("", "1:60", "1:05.0010", "nan", "-1", "1e10", "0:00:52"):
+            with self.assertRaises(argparse.ArgumentTypeError):
+                explore.parse_time(text)
+        for args in [
+            ("frame", "latest", "--at", "10.1"), ("marks", "latest", "--to", "100"),
+            ("frames", "latest", "--from", "3", "--to", "3"),
+            ("frames", "latest", "--from", "0", "--to", "10", "--fps", "15"),
+        ]:
+            with self.assertRaises(ValueError):
+                self.query(*args)
+        self.assertFalse(list(self.take.glob("extract-*")))
+
+    def test_no_guessing_recording_ids_or_touching_trash(self):
+        sibling = self.root / ("d" + "e" * 31)
+        sibling.mkdir()
+        pointtake.save(sibling, dict(self.info, created=2))
+        (sibling / "take.mp4").touch()
+        self.assertEqual([x["id"] for x in self.query("list")], [self.take.name, sibling.name])
+        self.assertEqual(self.query("summary", "de")["video"], str(sibling / "take.mp4"))
+        for key in ["d", "", "../", "ffffffff"]:
+            with self.assertRaises(ValueError):
+                self.query("marks", key)
+        (self.take / "take.webm").unlink()
+        self.assertEqual(self.query("summary", "latest")["id"], sibling.name)
+
+    def test_search_and_pointer_intervals(self):
+        result = self.query("transcript", "latest", "--find", "MENU  HERE")
+        self.assertEqual(len(result["segments"]), 1)
+        self.assertEqual(result["segments"][0]["marks"], [1, 2])
+        self.assertEqual(self.query("marks", "d", "--from", "2", "--to", "6.2"),
+                         [dict(ms=2000, kind="frame", id=2)])
+        self.assertEqual(self.query("pointer", "d", "--from", "1", "--to", "5.8"),
+                         dict(at_start=[.1, .2], changes=[[2500]]))
+        self.assertEqual(self.query("pointer", "d", "--from", "2.5")["at_start"], None)
+
+    def test_context_discloses_frame_times_and_clean_layer(self):
+        result = self.query("context", "d", "--at", "6.300")
+        self.assertEqual([x["frame_ms"] for x in result["frames"]], [2400, 6200, 7700])
+        self.assertEqual([x["pointer"] for x in result["frames"]], [None, [.35, .13], [.35, .13]])
+        self.assertEqual([r["text"] for r in result["segments"]], ["Fix the size"])
+        self.assertEqual(result["frames"][1]["marks"], [3])
+        self.assertEqual(result["marks"][0]["ms"], 6200)
+        self.assertTrue(media.screenshot.call_args_list[1].args[3][0]["strokes"])
+        self.assertEqual(media.screenshot.call_args_list[1].kwargs["cursor"], [.35, .13])
+        selected = self.query("context", "d", "--mark", "3")
+        self.assertEqual(selected["at_ms"], 6200)
+        with self.assertRaisesRegex(ValueError, "No mark"):
+            self.query("context", "d", "--mark", "0")
+        clean = self.query("frame", "d", "--at", "6.300", "--clean")
+        self.assertIsNone(media.screenshot.call_args.args[3])
+        self.assertIsNone(media.screenshot.call_args.kwargs["cursor"])
+        self.assertEqual(clean["frames"][0]["marks"], [3])
+        self.assertNotEqual(clean["directory"], result["directory"])
+        self.assertTrue((Path(result["directory"]) / "index.json").exists())
+        self.assertFalse((self.take / "export").exists())
+        self.assertEqual(pointtake.load(self.take), self.info)
+
+    def test_context_reuses_reports_and_never_overwrites_earlier_evidence(self):
+        first = self.query("context", "d")
+        self.assertEqual(first["marks"], 3)
+        self.assertEqual(first, self.query("context", "latest"))
+        directory = Path(first["timeline"]).parent
+        original = (directory / "timeline.json").read_bytes()
+        self.assertEqual(json.loads(original)["marks"][1]["kind"], "frame")
+        self.assertIn("pointtake context", (directory / "walkthrough.md").read_text())
+        self.assertEqual(media.versions(self.take), (1, 1))
+        (directory / "mark-002.jpg").unlink()
+        self.assertNotEqual(first["timeline"], self.query("context", "d")["timeline"])
+        pointtake.save(self.take, dict(self.info, edit=1, marks=[]))
+        third = self.query("context", "d")
+        self.assertEqual(third["marks"], 0)
+        self.assertEqual(media.versions(self.take), (1, 3))
+        self.assertEqual((directory / "timeline.json").read_bytes(), original)
+        self.assertEqual(self.query("context", "latest"), third)
+
+    def test_concurrent_writer_and_malformed_speech(self):
+        with media.exclusive(self.take), self.assertRaises(BlockingIOError):
+            self.query("context", "latest")
+        (self.take / "transcript-1.json").write_text("bad")
+        with self.assertRaisesRegex(ValueError, "unreadable"):
+            self.query("context", "d")
+        self.assertEqual(media.versions(self.take), (1, 0))
+
+    def test_thumbnail_novelty_preserves_short_unmarked_change(self):
+        base, flash, settle = [bytes([v] * 90) for v in (240, 26, 142)]
+        samples = [(i * 100, flash if 32 <= i < 35 else settle if 80 <= i else base)
+                   for i in range(101)]
+        selected = media.distinct_scenes(samples, 8)
+        self.assertEqual(len(selected), 3)
+        self.assertTrue(3200 <= selected[1] < 3500)
+        self.assertTrue(8000 <= selected[2])
+        self.assertEqual(len(media.distinct_scenes(samples, 2)), 2)
+        self.assertEqual(len(media.distinct_scenes([(1, base), (1000, base)], 8)), 1)
+
+    def test_contact_sheet_spans_both_the_marked_and_unmarked_timeline(self):
+        marks = [dict(id=i, ms=50*i, frame_ms=50*i, x=0, y=0, image=f"mark-{i:03}.jpg")
+                 for i in range(1, 21)]
+        scenes = [dict(frame_ms=i*25, image=f"scene-{i:02}.jpg") for i in range(1, 16)]
+        sheet = media.highlights(marks, scenes)
+        self.assertEqual([m[0] for m in sheet], sorted(set(m[0] for m in sheet)))
+        self.assertEqual(len(sheet), 12)
+        self.assertEqual(sum(m[1] == "Scene" for m in sheet), 4)
+        self.assertEqual(sheet[0][0], 25)
+        self.assertIn((50, "Mark 1", "mark-001.jpg"), sheet)
+        self.assertEqual(sheet[-1], (1000, "Mark 20", "mark-020.jpg"))
+        self.assertEqual(media.highlights([], scenes)[-1][0], 375)
+
+    def test_resize_limits_ink_to_correct_layout_but_preserves_speech_time(self):
+        sizes = [(0, 900, 600), (1, 900, 600), (2, 600, 900), (6, 800, 600)]
+        frames = [dict(pts_time=str(t), width=w, height=h) for t, w, h in sizes]
+        marks = [dict(ms=t, x=.1, y=.5) for t in (550, 2130, 1940, 3540)]
+        viewports = {"1": [1200, 800], "2": [600, 900], "3": [900, 600]}
+        changes = media.align_resize(marks, viewports, frames)
+        annotations.limit_overlays(marks, changes)
+        self.assertEqual(changes, [2000, 6000])
+        self.assertEqual([m["ms"] for m in marks], [550, 1999, 2000, 3540])
+        self.assertEqual([m.get("press_ms") for m in marks], [None, 2130, 1940, None])
+        self.assertEqual(annotations.normalized(marks), marks)
+        self.assertFalse(annotations.valid(marks[1]))  # Not accepted as user-supplied input.
+        self.assertTrue(explore.active(marks[0], 1999))
+        self.assertFalse(explore.active(marks[0], 2000))
+        self.assertFalse(explore.active(marks[1], 2000))
+        self.assertTrue(explore.active(marks[2], 2000))
+        rows = [dict(start_ms=t, end_ms=t+100, marks=[]) for t in (1940, 2130)]
+        media.link_marks(rows, marks[1:3])
+        self.assertEqual([r["marks"] for r in rows], [[2], [1]])
+
+    def test_size_boundaries_leave_unrelated_points_untouched(self):
+        track = annotations.Track(self.take / "sample", [900, 600])
+        for ms, size in [(0, [900, 600]), (2500, [900, 600]), (3500, [800, 600]), (3600, [800, 600])]:
+            track.append(ms, size, None)
+        self.assertEqual(track.resizes, [3500])
+        marks = [dict(ms=1500, x=.1, y=.3), dict(ms=3500, x=.2, y=.4),
+                 dict(ms=1600, x=.1, y=.3, strokes=[[[.1, .3, 0], [.2, .4, 600]]])]
+        annotations.limit_overlays(marks, track.resizes)
+        self.assertEqual([m.get("until_ms") for m in marks], [None, None, 3500])
+        self.assertEqual(annotations.normalized(marks), marks)
+        for bad in [dict(press_ms=-1), dict(press_ms=2000), dict(until_ms=None), dict(until_ms=1)]:
+            with self.assertRaises(ValueError):
+                annotations.normalized([dict(marks[0], **bad)])
+
+
+if __name__ == "__main__":
+    unittest.main()

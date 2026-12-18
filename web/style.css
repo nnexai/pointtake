@@ -62,29 +62,43 @@ main { margin: 0 3vw }
 #size { margin-left: auto }
 #error { background: light-dark(#ffebe3, #492325); padding: 12px; color: var(--danger); border-radius: 10px }
 .layout { display: grid; grid-template-columns: minmax(0, 1fr) clamp(230px, 22vw, 350px); gap: 20px }
-#stage { position: relative; display: grid; place-items: center; background: #101e22; color: #e9f4f3; border-radius: 14px; overflow: hidden; height: clamp(320px, min(43vw, 100vh - 330px), 86vh) }
+#stage { position: relative; display: grid; place-items: center; background: #101e22; color: #e9f4f3; border-radius: 14px; overflow: hidden; height: clamp(300px, min(43vw, 100vh - 310px), 86vh) }
 #shield, #unfinished { max-width: 420px; padding: 18px; text-align: center }
 #stage.covered video, #stage.covered #overlay { visibility: hidden }
-#stage.covered { height: 200px }
-#shortcut { font-size: 14px; color: var(--muted); border-top: 1px solid var(--edge); padding-top: 14px }
+#stage.covered { height: auto; color: var(--ink); background: var(--surface); border: 1px solid var(--edge) }
+#shield { max-width: 520px; padding: 28px }
+#shield p { color: var(--muted); margin: 0 }
+#shield #shortcut { margin-top: 14px; font-size: 14px; color: var(--accent); font-weight: 600 }
 #status { color: var(--ink) }
 #surface:empty, #size:empty, #clock:empty { display: none }
 #session button { padding: 6px 10px; font-size: 14px }
-video { position: absolute; width: 100%; height: 100%; object-fit: contain }
+video, #still { position: absolute; width: 100%; height: 100%; object-fit: contain; cursor: pointer; background: #101e22 }
 #overlay { position: absolute; inset: 0; pointer-events: none; overflow: hidden }
 .pin { display: grid; place-items: center; position: absolute; width: 36px; height: 36px; transform: translate(-50%, -50%); border: 4px solid #ffca28; border-radius: 50%; box-shadow: 0 0 0 2px #151c21, inset 0 0 0 2px #151c21 }
 .pin b { position: absolute; left: 28px; bottom: 25px; color: #15252a; background: #ffca28; border-radius: 20px; padding: 0 6px; font-size: 14px }
-aside { background: var(--surface); padding: 18px; border: 1px solid var(--edge); border-radius: 14px; max-height: max(320px, 100vh - 170px); overflow: auto; overflow-wrap: anywhere }
-#marks, #speech { color: var(--muted); font-size: 15px }
+aside { background: var(--surface); padding: 16px; border: 1px solid var(--edge); border-radius: 14px; max-height: max(440px, 100vh - 154px); overflow: auto; overflow-wrap: anywhere;
+  display: flex; flex-direction: column; min-width: 0 }
+#heading { margin-bottom: 8px }
+#marks, #speech { color: var(--muted); font-size: 15px; overflow: auto; overscroll-behavior: contain; scrollbar-width: thin }
+#marks:has(+ #transcript:not([hidden])) { max-height: clamp(130px, 29vh, 360px); flex-shrink: 0 }
+#marks button { display: grid; grid-template-columns: auto 1fr; gap: 2px 12px; padding: 9px 8px }
+.excerpt { grid-column: 1 / -1; color: var(--muted); font-size: 13px; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden }
 aside button { display: flex; width: 100%; gap: 12px; padding: 10px; text-align: left; border: none; font-weight: 400 }
 aside button.active { background: light-dark(#fff1b7, #534216); color: var(--ink); opacity: 1 }
 .time { color: var(--accent); font-weight: 650 }
-#transcript { border-top: 1px solid var(--edge); padding-top: 18px; margin-top: 18px }
+#transcript { display: flex; flex-direction: column; min-height: 0; border-top: 1px solid var(--edge); padding-top: 12px; margin-top: 12px }
 #speech button { display: block }
 #speech span { display: block; font-size: 13px }
+#search { font: inherit; font-size: 14px; color: var(--ink); background: var(--page);
+  padding: 8px 10px; border: 1px solid var(--control); border-radius: 9px; width: 100%; margin-bottom: 8px }
+#matches, #handoff { color: var(--accent); margin: 0 0 12px; font-size: 14px }
+#handoff { position: fixed; bottom: 8px; left: 50%; transform: translateX(-50%); z-index: 1;
+  padding: 10px 16px; border: 1px solid var(--control); border-radius: 12px; box-shadow: 0 4px 16px #0002;
+  width: max-content; max-width: 90vw; background: var(--surface) }
+#handoff code { user-select: all; overflow-wrap: anywhere }
 .path { display: flex; align-items: center; gap: 12px }
-#copyPath { font-size: 13px; padding: 5px 7px; border: 0; background: transparent; color: var(--accent); white-space: nowrap }
-#copyPath:hover { background: var(--hover) }
+.path button { font-size: 13px; padding: 5px 7px; border: 0; background: transparent; color: var(--accent); white-space: nowrap }
+.path button:hover { background: var(--hover) }
 #files { border-top: 1px solid var(--edge); padding-bottom: 18px }
 #files .bar { padding: 0 0 8px }
 summary { padding: 12px 0; color: var(--muted); font-size: 15px; cursor: pointer; font-weight: 600 }
@@ -99,7 +113,9 @@ dialog h2 { font-size: 21px }
 dialog p { color: var(--muted) }
 dialog .bar { padding-bottom: 0; justify-content: flex-end }
 #removed { display: block; margin-top: 6px; width: 100%; max-width: none }
-#model { padding-top: 0; gap: 10px }
+#model { padding: 14px 0 0; gap: 10px }
+#model button, #model select, #actions button { padding: 6px 10px; font-size: 14px }
+#model label, #saved, #hint { font-size: 14px }
 #saved { flex: 1; min-width: 140px }
 #saved:empty { display: none }
 #model label { max-width: 100% }
@@ -128,7 +144,7 @@ dialog .bar { padding-bottom: 0; justify-content: flex-end }
 @media (max-width: 850px) {
   .layout { grid-template-columns: minmax(0, 1fr); gap: 0 }
   #stage { height: max(260px, min(58vw, 65vh)) }
-  aside { max-height: none; margin-bottom: 14px }
+  aside { max-height: max(510px, 85vh); margin-bottom: 14px }
   header, .bar { gap: 8px; padding-block: 10px }
   #welcome { margin-top: clamp(18px, 5vh, 50px) }
 }
@@ -156,10 +172,13 @@ dialog .bar { padding-bottom: 0; justify-content: flex-end }
 #desktopOption, #trackOption { display: flex; align-items: center; gap: 7px; color: var(--muted); font-size: 14px; cursor: pointer }
 #desktopOption { margin-top: 16px }
 #desktop { margin: 0; width: 16px; height: 16px }
-#review .bar { padding: 10px 0 0; gap: 12px }
-#review button { font-size: 14px; padding: 6px 12px }
+#review .bar { padding: 10px 0 0; gap: 8px }
+#review button, #speed { font-size: 14px; padding: 6px 9px }
+#transport svg { margin: 0 }
+#play svg { fill: currentColor }
 #addMark[aria-pressed=true] { border-color: var(--accent); background: var(--hover) }
-#moment { margin-left: auto; font-size: 13px; font-variant-numeric: tabular-nums }
+#moment { margin-right: auto; font-size: 13px; font-variant-numeric: tabular-nums }
+#session:has(~ #workspace #review:not([hidden])) #clock { display: none }
 #timeline { height: 56px; position: relative; margin-top: 10px; background: #101e22; border-radius: 8px; overflow: hidden }
 #thumbnails, #scrub, #ticks { position: absolute; inset: 0; width: 100%; height: 100%; margin: 0 }
 #thumbnails { display: flex; opacity: .8 }
@@ -172,7 +191,15 @@ dialog .bar { padding-bottom: 0; justify-content: flex-end }
 #ink { pointer-events: auto; touch-action: none; cursor: crosshair }
 #playhead { position: absolute; pointer-events: none; width: 10px; height: 10px; background: #00e3db; border: 2px solid #102f31; border-radius: 50%; transform: translate(-50%, -50%); box-shadow: 0 0 0 1px white }
 
-#setup { margin-block: 10px; font-size: 14px; color: var(--muted) }
+#setup, #captureNote, #repair { margin-block: 10px; font-size: 14px; color: var(--muted) }
+#repair { background: var(--hover); border-radius: 12px; padding: 0 14px }
+#repair summary { color: var(--strong) }
+#repair p { margin-top: 0 }
+#repair .path { font-size: 13px; overflow-wrap: anywhere }
+#recheck { margin: 14px 8px 14px 0; padding: 6px 10px }
+#setup ol { padding-left: 20px }
+#setup li + li { margin-top: 9px }
+#setup .path { padding-block: 5px; font-size: 13px }
 #setup code { overflow-wrap: anywhere }
 #steps { display: flex; gap: 4px }
 #steps svg { margin: 0 }

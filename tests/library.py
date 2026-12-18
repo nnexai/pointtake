@@ -45,7 +45,8 @@ def check(root, page):
         expect(page.locator("#marks button").first).to_contain_text("Frame")
         page.wait_for_selector("#thumbnails canvas")
         page.locator("#marks button").first.click()
-        wait_for(page, "video.paused && !video.seeking && video.controls && video.readyState >= 2")
+        wait_for(page, "video.paused && !video.seeking && !video.controls && video.readyState >= 2")
+        expect(page.locator("#play")).to_be_visible()
         assert abs(page.evaluate("video.currentTime") - .25) < .002
         page.locator("#scrub").evaluate("el => {el.value=550; el.dispatchEvent(new Event('input'))}")
         wait_for(page, "!video.seeking && Math.abs(video.currentTime-.55)<.002")
@@ -84,6 +85,20 @@ def check(root, page):
         page.click("#copyPath")
         expect(page.locator("#copyPath")).to_have_text("Copied")
         assert page.evaluate("window.copiedPath") == str(take / "take.webm")
+        page.click("#agent")
+        expect(page.locator("#handoff")).to_contain_text("Local command copied")
+        assert page.evaluate("copiedPath") == "pointtake context " + take.name
+        page.locator("#marks button").first.click()
+        wait_for(page, "video.paused && !video.seeking && video.currentTime === .25")
+        page.click("#copyMoment")
+        assert page.evaluate("copiedPath") == "pointtake context " + take.name + " --at 0.250"
+        # The decoder can seek a few ms into the frame, never across it.
+        page.click("#nextFrame")
+        wait_for(page, "!video.seeking && indexAt(frameTimes,video.currentTime*1000)===7")
+        page.keyboard.press(",")
+        wait_for(page, "!video.seeking && indexAt(frameTimes,video.currentTime*1000)===6")
+        page.keyboard.press(".")
+        wait_for(page, "!video.seeking && indexAt(frameTimes,video.currentTime*1000)===7")
         files(page)
         page.click("#remove")
         page.click("#cancel")

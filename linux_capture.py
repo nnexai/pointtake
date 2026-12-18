@@ -58,11 +58,17 @@ class Portal:
             raise RuntimeError("The desktop refused screen sharing.")
         return replies[0][1]
 
-    def select(self, surface):
+    def capabilities(self):
         props, = self.bus.call_sync(PORTAL, OBJECT, "org.freedesktop.DBus.Properties", "GetAll",
                                     V("(s)", (CAST,)), None, Gio.DBusCallFlags.NONE, 4000).unpack()
-        if not props.get("AvailableCursorModes", 0) & 4:
+        return props.get("AvailableCursorModes", 0), props.get("AvailableSourceTypes", 0)
+
+    def select(self, surface):
+        modes, types = self.capabilities()
+        if not modes & 4:
             raise RuntimeError("The screen sharing portal has no pointer metadata. Try Chrome capture.")
+        if not types & (2 if surface == "window" else 1):
+            raise RuntimeError("The screen sharing portal does not support this source.")
         self.session = self.request("CreateSession", "(a{sv})",
                                     session_handle_token=V("s", "pt" + secrets.token_hex(16)))["session_handle"]
         self.bus.signal_subscribe(PORTAL, "org.freedesktop.portal.Session", "Closed", self.session,
@@ -229,7 +235,8 @@ def capture(fd, node, serial, portal):
             scale = min(1, 1920 / w, 1080 / h)
             width, height = (max(2, round(v * scale / 2) * 2) for v in (w, h))
             writer = Gst.parse_launch(
-                "appsrc name=frames is-live=true format=time block=true ! "
+                "appsrc name=frames is-live=true format=time max-buffers=2 max-bytes=0 "
+                "leaky-type=downstream block=false ! "
                 "videoconvertscale add-borders=true ! "
                 f"video/x-raw,format=I420,width={width},height={height},pixel-aspect-ratio=1/1 ! "
                 "vp8enc deadline=1 cpu-used=6 threads=4 target-bitrate=1200000 "
@@ -291,10 +298,16 @@ def capture(fd, node, serial, portal):
 def main():
     Gst.init(None)
     if sys.argv[1:] == ["--check"]:
-        return int(not all(Gst.ElementFactory.find(f) for f in
-                           ("pipewiresrc", "appsink", "appsrc", "pulsesrc", "videoconvertscale",
-                            "vp8enc", "opusenc", "level", "webmmux")))
+        Pixels()
+        return int(Gst.version()[:2] < (1, 20) or not all(Gst.ElementFactory.find(f) for f in
+                   ("pipewiresrc", "appsink", "appsrc", "pulsesrc", "videoconvertscale",
+                    "audioconvert", "audioresample", "vp8enc", "opusenc", "level", "webmmux")))
     portal = Portal()
+    if sys.argv[1:] == ["--portal"]:
+        modes, types = portal.capabilities()
+        if modes == types == 0:
+            return 2
+        return int(not (modes & 4 and types & 3))
     GLib.io_add_watch(sys.stdin.fileno(), GLib.IO_IN | GLib.IO_HUP, lambda *_: portal.stop())
     try:
         capture(*portal.select(sys.argv[1]), portal)

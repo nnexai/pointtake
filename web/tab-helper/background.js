@@ -38,8 +38,8 @@ chrome.runtime.onConnectExternal.addListener(port => {
         port.postMessage({linked: true});
         link.port.postMessage({action: 'start'});
       } else if (msg.handle !== link.handle && link.paired) unlink();
-    } else if (link.paired && ['arm', 'point', 'saved', 'failed'].includes(msg.action)) {
-      link.port.postMessage({action: msg.action});
+    } else if (link.paired && ['arm', 'point', 'saved', 'failed', 'flush'].includes(msg.action)) {
+      link.port.postMessage({action: msg.action, at: msg.at});
     }
   });
 });
@@ -81,6 +81,8 @@ async function activate(tab) {
 chrome.action.onClicked.addListener(activate);
 chrome.commands.onCommand.addListener((command, tab) => {
   if (link?.paired && link.tabId === tab?.id) {
-    link.port.postMessage({action: command === 'draw' ? 'arm' : 'point'});
+    link.port.postMessage({action: command === 'draw' ? 'arm' : 'point', at: Date.now()});
+  } else if (command === 'draw' && tab?.id && !link?.paired) {
+    activate(tab);
   }
 });

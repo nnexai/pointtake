@@ -11,7 +11,7 @@ try MainActor.assumeIsolated {
     guide.size = frame
     guide.started = (options["started"] as? Double ?? Date().timeIntervalSince1970 * 1000) / 1000
     guide.linked = options["linked"] as? Bool == true
-    guide.show(on: screen)
+    guide.show(on: screen, native: options["native"] as? Bool == true)
     FileHandle.standardOutput.write(Data("ready\n".utf8))
     DispatchQueue.global().async {
         while let line = readLine(), let message = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any] {

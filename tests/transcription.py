@@ -69,6 +69,16 @@ def check(root, page):
         page.click("#viewText")
         page.click("#copyText")
         assert page.evaluate("window.hasTimestamp")
+        page.fill("#search", "not-a-word-in-the-sample")
+        expect(page.locator("#matches")).to_have_text("0 matches")
+        expect(page.locator("#speech button:visible")).to_have_count(0)
+        words = page.evaluate("saved.speech.segments[0].text.toUpperCase()")
+        page.fill("#search", words)
+        page.press("#search", "Enter")
+        wait_for(page, """video.paused && !video.seeking &&
+          Math.abs(video.currentTime * 1000 - saved.speech.segments[0].start_ms) < 10""")
+        expect(page.locator("#speech button").first).to_have_class("active")
+        page.fill("#search", "")
         for width, theme in [(320, "dark"), (1280, "light")]:
             page.emulate_media(color_scheme=theme)
             page.set_viewport_size({"width": width, "height": 800})

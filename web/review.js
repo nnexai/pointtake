@@ -2,8 +2,63 @@
 
 let cursorTrack = [], frameTimes = [], sampler, pendingInk;
 const scrub = $('scrub');
+const still = $('still');
+let observer, decoded, verifyTimer;
+
+function clearStill() {
+  clearTimeout(verifyTimer);
+  still.onload = null;
+  still.hidden = true;
+  still.removeAttribute('src');
+}
+
+function verifyPausedFrame() {
+  // With variable frame rates Chrome sometimes holds an older picture on
+  // seek. Decode the exact presentation timestamp locally if that happens.
+  // Only for paused replay. Never fetch, show or store a live screen image.
+  if (!video.paused || video.seeking || capture || !current?.ready || !frameTimes.length) return;
+  const pts = frameTimes[Math.max(0, indexAt(frameTimes, Math.round(video.currentTime * 1000)))];
+  clearTimeout(verifyTimer);
+  verifyTimer = setTimeout(() => {
+    if (decoded === pts || video.seeking || !video.paused || pendingInk || !current?.ready) return;
+    still.onload = () => {
+      if (!video.paused || video.seeking || pendingInk) return;
+      still.hidden = false;
+      refresh();
+    };
+    still.src = base + current.id + '/still/' + pts;
+  }, 75);
+}
+
+function playPause() {
+  if (pendingInk || !current?.ready || capture) return;
+  if (video.paused) video.play().catch(() => error('Could not play the recording. Try the original file.'));
+  else video.pause();
+}
+
+function transport() {
+  const playing = !video.paused;
+  $('play').setAttribute('aria-label', playing ? 'Pause' : 'Play');
+  $('play').querySelector('path').setAttribute('d', playing ? 'M6 4h4v16H6zM15 4h4v16h-4z' : 'M7 4v16l13-8z');
+  $('sound').setAttribute('aria-label', video.muted ? 'Unmute' : 'Mute');
+  $('sound').querySelector('path').setAttribute('d', 'M4 9h4l5-5v16l-5-5H4z' +
+    (video.muted ? 'M17 9l5 6M22 9l-5 6' : 'M17 8q4 4 0 8M20 5q6 7 0 14'));
+}
+
+$('play').onclick = video.onclick = still.onclick = playPause;
+$('sound').onclick = () => { video.muted = !video.muted; };
+$('speed').onchange = () => { video.playbackRate = +$('speed').value; };
+video.addEventListener('play', () => { selectedMark = null; clearStill(); transport(); });
+video.addEventListener('pause', () => { transport(); refresh(); verifyPausedFrame(); });
+video.addEventListener('volumechange', transport);
+video.addEventListener('seeking', clearStill);
+video.addEventListener('seeked', verifyPausedFrame);
 
 function resetReview() {
+  clearStill();
+  decoded = undefined;
+  if (observer !== undefined) video.cancelVideoFrameCallback(observer);
+  observer = undefined;
   video.onloadedmetadata = null;
   $('review').hidden = $('playhead').hidden = $('trackOption').hidden = true;
   $('ticks').replaceChildren();
@@ -62,14 +117,27 @@ window.addEventListener('keydown', event => {
   if (event.key === ',' || event.key === '.') {
     event.preventDefault();
     stepFrame(event.key === ',' ? -1 : 1);
+  } else if (event.key === ' ' && !event.target.closest('button, summary')) {
+    event.preventDefault();
+    playPause();
   }
 });
 
 async function openReview(take) {
   const id = take.id;
+  transport();
+  if (video.requestVideoFrameCallback) {
+    const presented = (_, frame) => {
+      if (current?.id !== id) return;
+      decoded = Math.round(frame.mediaTime * 1000);
+      observer = video.requestVideoFrameCallback(presented);
+    };
+    observer = video.requestVideoFrameCallback(presented);
+  }
   const setup = () => {
     if (id !== current?.id || !Number.isFinite(video.duration)) return;
     video.onloadedmetadata = null;
+    video.playbackRate = +$('speed').value;
     scrub.max = Math.max(1, Math.floor(video.duration * 1000));
     $('review').hidden = false;
     markTicks();
@@ -117,6 +185,7 @@ async function openReview(take) {
 }
 
 function updateReview(ms) {
+  highlightSpeech(ms);
   scrub.value = Math.round(ms);
   scrub.setAttribute('aria-valuetext', time(ms));
   $('moment').textContent = time(ms) + ' / ' + time(+scrub.max);
@@ -131,6 +200,32 @@ function updateReview(ms) {
   dot.hidden = false;
 }
 
+let copyTimer;
+async function copyCommand(moment) {
+  const take = current;
+  if (!take?.ready) return;
+  const seconds = ((selectedMark?.ms ?? Math.round(video.currentTime * 1000)) / 1000).toFixed(3);
+  const command = 'pointtake context ' + take.id + (moment ? ' --at ' + seconds : '');
+  const status = $('handoff');
+  clearTimeout(copyTimer);
+  try {
+    await navigator.clipboard.writeText(command);
+    if (current !== take) return;
+    status.textContent = 'Local command copied. Paste it into your agent to inspect ' +
+      (moment ? 'the moment at ' + time(+seconds * 1000) : 'this walkthrough') + '.';
+    copyTimer = setTimeout(() => { status.hidden = true; }, 5000);
+  } catch {
+    if (current !== take) return;
+    status.textContent = 'Copy this local command manually. ';
+    const code = document.createElement('code');
+    code.textContent = command;
+    status.append(code);
+  }
+  status.hidden = false;
+}
+$('agent').onclick = () => copyCommand(false);
+$('copyMoment').onclick = () => copyCommand(true);
+
 scrub.oninput = () => { jump(+scrub.value); };
 $('showTrack').onchange = refresh;
 
@@ -139,7 +234,7 @@ function endInk() {
   pendingInk.close();
   pendingInk = null;
   $('ink').hidden = true;
-  video.controls = true;
+  $('play').disabled = false;
   $('addMark').setAttribute('aria-pressed', 'false');
   $('addMark').textContent = 'Mark or draw';
   if (saved) reviewHint();
@@ -151,7 +246,7 @@ $('addMark').onclick = () => {
   if (busy || capture || !current.ready || video.readyState < 2 || video.seeking) return;
   error();
   video.pause();
-  video.controls = false;
+  $('play').disabled = true;
   const ms = Math.min(+scrub.max, Math.round(video.currentTime * 1000)), take = current;
   const canvas = $('ink');
   canvas.hidden = false;
@@ -165,6 +260,7 @@ $('addMark').onclick = () => {
     lock(true);
     try {
       current = await api(take.id + '/annotate', JSON.stringify({edit: take.edit || 0, mark: {ms, ...mark}}));
+      selectedMark = null;
       listMarks();
       markTicks();
       lastPins = undefined;

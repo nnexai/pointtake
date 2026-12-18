@@ -74,6 +74,25 @@ def check_desktop_window(context, url):
     page.close()
 
 
+def check_stale_picker(context, url):
+    page = context.new_page()
+    state = {"status": "stale", "help": "The portal reports no sources."}
+    page.route("**/desktop", lambda route: route.fulfill(json=state))
+    page.goto(url)
+    page.wait_for_selector("#record:enabled")
+    expect(page.locator("#repair")).to_be_visible()
+    page.click("#repair summary")
+    expect(page.locator("#repairHelp")).to_contain_text("no sources")
+    page.click("#recheck")
+    expect(page.locator("#recheckResult")).to_contain_text("unavailable")
+    state.update(status="ready")
+    page.click("#recheck")
+    expect(page.locator("#repair")).to_be_hidden()
+    expect(page.locator("#prepare")).to_contain_text("System capture is ready")
+    assert page.evaluate("!capture && !document.getElementById('desktopOption').hidden")
+    page.close()
+
+
 def float_controls(page, errors):
     with page.context.expect_page() as popup:
         page.click("#float")
@@ -141,6 +160,7 @@ def check(root, page):
     page.on("pageerror", lambda e: errors.append(str(e)))
     with server(root) as url:
         check_desktop_window(page.context, url)
+        check_stale_picker(page.context, url)
         page.goto(url)
         for width in (320, 600, 1280):
             page.set_viewport_size({"width": width, "height": 720})

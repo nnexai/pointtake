@@ -37,6 +37,40 @@ def valid(mark):
     return count >= 2 and strokes[0][0] == [mark["x"], mark["y"], 0]
 
 
+def normalized(marks):
+    """Keep legacy time-only cues as intentional whole-frame references."""
+    if not isinstance(marks, list):
+        raise ValueError("This recording contains an invalid mark")
+    result = []
+    for mark in marks:
+        # Only the recorder adds these after observing an encoded size change.
+        # A client cannot supply an arbitrary playback or speech interval.
+        if not isinstance(mark, dict):
+            raise ValueError("This recording contains an invalid mark")
+        plain = dict(mark)
+        press = plain.pop("press_ms", plain.get("ms"))
+        until = plain.pop("until_ms", None)
+        if (not valid(plain) or type(press) is not int or press < 0 or abs(press - plain["ms"]) > 250
+                or ("until_ms" in mark and (type(until) is not int or not plain["ms"] < until < 2**53))):
+            raise ValueError("This recording contains an invalid mark")
+        result.append(dict(mark) if "x" in mark else dict(mark, kind="frame"))
+    return result
+
+
+def display_end(mark):
+    duration = mark["strokes"][-1][-1][2] if "strokes" in mark else 0
+    return mark["ms"] + 1800 + duration
+
+
+def limit_overlays(marks, resizes):
+    """Never carry an old location across a change of the source's layout."""
+    for mark in marks:
+        if "x" in mark:
+            i = bisect.bisect_right(resizes, mark["ms"])
+            if i < len(resizes) and resizes[i] < display_end(mark):
+                mark["until_ms"] = resizes[i]
+
+
 def fit(source, frame):
     """The same centered, aspect-preserving placement as videoconvertscale."""
     w, h = source
@@ -70,18 +104,18 @@ class Track:
         self.path, self.frame = path, frame
         self.recent = deque()
         self.previous = False
-        self.visible = None
+        self.resizes = []
 
     def append(self, ms, size, point):
         if self.recent and ms < self.recent[-1][0]:
             return
         if point and not (0 <= point[0] < size[0] and 0 <= point[1] < size[1]):
             point = None
+        if self.recent and size != self.recent[-1][1]:
+            self.resizes.append(ms)
         self.recent.append((ms, size, point))
         while len(self.recent) > 1 and self.recent[1][0] < ms - 125000:
             self.recent.popleft()
-        if point:
-            self.visible = self.recent[-1]
         pos = project(point[0] / size[0], point[1] / size[1], size, self.frame) if point else None
         if self.previous != pos:
             with self.path.open("a") as out:
@@ -137,7 +171,7 @@ def pointer_at(track, ms):
         return track[i - 1][1:]
 
 
-def draw(pixels, width, height, marks):
+def draw(pixels, width, height, marks, cursor=None):
     """Stroke clipped, round-capped lines on RGB24 pixels. No font or GUI needed."""
     def stamp(x, y, r, color):
         x, y = round(x), round(y)
@@ -173,3 +207,11 @@ def draw(pixels, width, height, marks):
         for radius, color in [(pen + 2, b"\x10\x19\x1c"), (pen, b"\xff\xca\x28")]:
             for line in lines:
                 stroke(line, radius, color)
+    if cursor:
+        # Match the small teal dot in replay. A pointer observation is never
+        # a numbered mark and doesn't imply that the speaker clicked.
+        x, y = cursor[0] * width, cursor[1] * height
+        radius = max(3, min(6, round(min(width, height) / 140)))
+        for r, color in [(radius + 3, b"\xff\xff\xff"), (radius + 2, b"\x10\x2f\x31"),
+                         (radius, b"\x00\xe3\xdb")]:
+            stamp(x, y, r, color)

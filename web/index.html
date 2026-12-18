@@ -36,29 +36,48 @@
     <section id="welcome" aria-labelledby="recordTitle">
       <h2 id="recordTitle">Record a walkthrough</h2>
       <p id="prepare" role="status">Choose what to share, then allow your microphone.</p>
+      <button id="abortSetup" hidden>Cancel recording setup</button>
       <div id="sources">
         <button id="record" data-surface="browser" disabled>
           <svg aria-hidden="true" viewBox="0 0 24 24"><rect x="2" y="3" width="20" height="18" rx="3"/><path d="M2 9h20M6 6h.01M9 6h.01M6 13h12M6 17h7"/></svg>
-          <span>Web page<small>One Chrome tab. Use the tab helper to point and draw.</small></span>
+          <span>Web page<small>One Chrome tab. Use the extension to point and draw.</small></span>
         </button>
         <button data-surface="window" disabled>
           <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M6 16H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2v3"/><rect x="6" y="8" width="16" height="13" rx="2"/><path d="M6 12h16"/></svg>
-          <span>App window<small>One window, with its title bar and controls.</small></span>
+          <span>App window<small id="windowHint">One window, including its title bar and controls.</small></span>
         </button>
         <button data-surface="monitor" disabled>
           <svg aria-hidden="true" viewBox="0 0 24 24"><rect x="2" y="3" width="20" height="14" rx="2"/><path d="M12 17v4M8 21h8"/></svg>
           <span>Entire screen<small>Switch between apps. Everything visible is recorded.</small></span>
         </button>
       </div>
-      <details id="setup">
-        <summary>Point and draw in a Chrome tab</summary>
-        <p>In Chrome’s Extensions page, enable Developer mode, choose Load unpacked and select
-          <code>~/.local/opt/pointtake/web/tab-helper</code>. Pin Pointtake. After sharing an HTTPS tab,
-          click its extension icon to link it and start marking.</p>
-        <p>For a whole browser window, choose App window with system capture. No extension is needed.</p>
+      <p id="captureNote" role="status" hidden></p>
+      <details id="repair" hidden>
+        <summary>Restore window and screen sharing</summary>
+        <p id="repairHelp"></p>
+        <p>Restarting the service can interrupt other apps that use it. When ready, run this in a terminal.</p>
+        <div class="path">
+          <code id="restartCommand">systemctl --user restart xdg-desktop-portal.service</code>
+          <button id="copyRestart">Copy command</button>
+        </div>
+        <button id="recheck">Check again</button>
+        <span id="recheckResult" role="status"></span>
       </details>
-      <label id="desktopOption" hidden><input type="checkbox" id="desktop" checked> Use system capture for windows and screens</label>
-      <label id="parkOption" hidden><input type="checkbox" id="park" checked> Move Pointtake aside when the floating bar is ready</label>
+      <details id="setup">
+        <summary>Drawing setup and recording options</summary>
+        <label id="desktopOption" hidden><input type="checkbox" id="desktop" checked> Use system capture for windows and screens</label>
+        <label id="parkOption" hidden><input type="checkbox" id="park" checked> Move Pointtake aside when the floating bar is ready</label>
+        <p id="desktopHelp" hidden></p>
+        <p><strong>Chrome tab extension</strong></p>
+        <ol>
+          <li>Open <code>chrome://extensions</code> in Chrome and enable Developer mode.</li>
+          <li>Choose <strong>Load unpacked</strong> and select this folder.<div class="path">
+            <code id="helperPath">~/.local/opt/pointtake/web/tab-helper</code>
+            <button id="copyHelper">Copy path</button>
+          </div></li>
+          <li>Pin Pointtake. Once you share an HTTPS tab, click the icon in that tab to link it and draw. Link again after navigating to a new page.</li>
+        </ol>
+      </details>
       <p id="privacy">
         <svg aria-hidden="true" viewBox="0 0 24 24"><rect x="5" y="10" width="14" height="11" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3M12 14v3"/></svg>
         Saved on this device · Microphone audio only
@@ -68,29 +87,28 @@
       <strong id="status" role="status">Ready</strong>
       <span id="surface"></span>
       <meter id="meter" aria-label="Microphone level" min="0" max="1" hidden></meter>
+      <span id="quiet" role="status" hidden>Mic quiet · Check input if speaking</span>
       <span id="clock"></span>
       <span id="size"></span>
+      <button id="export" hidden>Export locally</button>
+      <button id="agent" class="primary" hidden title="Copy a local command for the whole walkthrough. No recording data is copied.">Copy for agent</button>
       <button id="aside" hidden>Move recorder aside</button>
       <span id="asideHelp" role="status" hidden></span>
     </div>
     <div id="workspace" class="layout" hidden>
       <section>
-        <div id="model" class="bar" hidden>
-          <label>Model <select id="engine"></select></label>
-          <button id="transcribe" class="primary">Transcribe</button>
-          <span id="saved" role="status"></span>
-          <button id="viewText" hidden>View text</button>
-        </div>
         <div id="stage">
           <div id="shield" hidden>
-            <h2>Recording in the background</h2>
+            <h2>Recording with narration</h2>
             <p id="shieldHint"></p>
+            <p id="shortcut" hidden></p>
           </div>
           <div id="unfinished" hidden>
             <h2 id="unfinishedTitle"></h2>
             <p id="unfinishedHelp"></p>
           </div>
-          <video id="video" playsinline controlslist="nofullscreen" disablepictureinpicture hidden></video>
+          <video id="video" playsinline disablepictureinpicture aria-label="Walkthrough" hidden></video>
+          <img id="still" alt="" hidden>
           <div id="overlay"></div>
           <div id="playhead" hidden></div>
           <canvas id="ink" hidden></canvas>
@@ -101,24 +119,41 @@
             <div id="ticks" aria-hidden="true"></div>
             <input id="scrub" type="range" min="0" max="1" step="1" value="0" aria-label="Seek through recording">
           </div>
-          <div class="bar">
+          <div class="bar" id="transport">
+            <button id="play" class="primary" aria-label="Play" title="Play or pause (space)">
+              <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M7 4v16l13-8z"/></svg>
+            </button>
             <div id="steps" hidden>
               <button id="backFrame" aria-label="Previous frame" title="Previous frame (,)"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M5 5v14M19 5 9 12l10 7z"/></svg></button>
               <button id="nextFrame" aria-label="Next frame" title="Next frame (.)"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M19 5v14M5 5l10 7-10 7z"/></svg></button>
             </div>
+            <button id="sound" aria-label="Mute" title="Mute or unmute">
+              <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M4 9h4l5-5v16l-5-5H4zM17 8q4 4 0 8M20 5q6 7 0 14"/></svg>
+            </button>
+            <select id="speed" aria-label="Playback speed">
+              <option value="0.5">0.5×</option><option value="1" selected>1×</option>
+              <option value="1.5">1.5×</option><option value="2">2×</option>
+            </select>
+            <span id="moment"></span>
             <button id="addMark" aria-pressed="false">Mark or draw</button>
             <label id="trackOption" hidden><input type="checkbox" id="showTrack" checked> Pointer</label>
-            <span id="moment"></span>
+            <button id="copyMoment" title="Copy a local command for nearby speech, frames and marks">Copy moment</button>
           </div>
         </div>
-        <div class="bar">
+        <div id="model" class="bar" hidden>
+          <label>Model <select id="engine"></select></label>
+          <button id="transcribe">Transcribe</button>
+          <span id="saved" role="status"></span>
+          <button id="viewText" hidden>View text</button>
+        </div>
+        <div class="bar" id="actions">
           <span id="hint"></span>
           <button id="recover" hidden>Recover recording</button>
           <button id="openExport" hidden>
             <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M20 13v5a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h5m3 0h6v6m0-6-10 10"/></svg><span id="exportLabel">Open export folder</span>
           </button>
-          <button id="export" class="primary" hidden>Export locally</button>
         </div>
+        <p id="handoff" role="status" hidden></p>
         <details id="files" hidden>
           <summary>Recording files</summary>
           <div class="bar">
@@ -139,12 +174,13 @@
       <aside>
         <h2 id="heading">Marks</h2>
         <div id="marks"></div>
-        <p id="shortcut" hidden></p>
         <div id="transcript" hidden>
           <div class="bar">
             <h2 tabindex="-1" id="textTitle">Transcript</h2>
             <button id="copyText">Copy text</button>
           </div>
+          <input type="search" id="search" aria-label="Search transcript" placeholder="Find spoken words">
+          <p id="matches" role="status" hidden></p>
           <div id="speech"></div>
         </div>
       </aside>

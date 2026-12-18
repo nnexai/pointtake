@@ -9,6 +9,18 @@ import pointer
 INK_DELAY = 650  # ms after the last stroke, independent of the mark timestamp.
 
 
+def event_time(gesture):
+    """Translate a Wayland input timestamp to the same epoch as the recording."""
+    now = time.time() * 1000
+    stamp = gesture.get_current_event_time()
+    if type(stamp) is int and stamp:
+        # Wayland timestamps wrap every 2^32 ms and can use a different clock.
+        delay = (round(time.monotonic() * 1000) - stamp) & 0xFFFFFFFF
+        if delay < 1500:
+            return now - delay
+    return now
+
+
 def window_at_pointer(at, hotspot, size, logical):
     """Two measurements of the same cursor, on the layer and in the portal."""
     x, y = at
@@ -28,6 +40,7 @@ class Target:
     logical: dict
     window: tuple = ()
     bounds: tuple | None = None
+    extent: tuple | None = None
 
 
 def snapshot(source, frame):
@@ -61,10 +74,22 @@ def snapshot(source, frame):
             name = space["output"]
             output = outputs[name]
             identity = (window["id"], space["id"], window["layout"])
-            target = Target(output["logical"], identity)
+            logical = output["logical"]
             w, h = window["layout"]["window_size"]
-            if not (w and h) or abs(w * frame[1] - h * frame[0]) > 2 * max(w, h):
+            if not (w and h):
                 raise pointer.Refused("Waiting for window resize")
+            # niri casts the surface bounding box, including client shadows
+            # and popups. Its IPC window_size is only the layout rectangle.
+            # Measure the actual stream origin from the pointer in that case.
+            # Margins need not be symmetric, even on a floating window.
+            scale = logical["scale"]
+            dw, dh = frame[0] - w * scale, frame[1] - h * scale
+            if min(dw, dh) >= -1 and max(dw, dh) > 1:
+                extent = (frame[0] / scale, frame[1] / scale)
+                return name, Target(logical, identity, extent=extent)
+            if abs(w * frame[1] - h * frame[0]) > 2 * max(w, h):
+                raise pointer.Refused("Waiting for window resize")
+            target = Target(logical, identity, extent=(w, h))
             try:
                 target.bounds = pointer.window_bounds(window, output, frame)[1:]
             except pointer.UnknownBounds:
@@ -97,24 +122,31 @@ class Controls:
         self.armed = False
         self.pending = self.feedback = self.timer = None
         self.size = frame
-        self.cursor = None
-        self.stable_since = 0
         self.flushing = False
 
-    def sample(self, size, cursor):
+    def sample(self, size, cursor, ms=None):
         if self.size != size and self.armed:
             self.changed()
-        if cursor != self.cursor or self.size != size:
-            self.stable_since = time.monotonic()
-        self.size, self.cursor = size, cursor
+        self.size = size
         if cursor and self.armed:
             for panel in self.panels:
-                if panel.calibrating:
+                # Ignore a sample already in the pipe before input passed
+                # through to the source, including the hover before arming.
+                if panel.calibrating and (ms is None or ms >= panel.measure_from):
                     panel.measure(cursor)
 
     def notify(self, text):
         for panel in self.panels:
             panel.status(text)
+
+    def microphone(self, level, quiet):
+        for panel in self.panels:
+            panel.level.set_value(level)
+            if quiet != panel.quiet:
+                panel.quiet = quiet
+                panel.level.set_tooltip_text("Microphone quiet. Check your input." if quiet else
+                                             "Microphone level")
+                panel.clock()
 
     def rebuild(self, monitors, *_):
         self.close("Displays changed. Press Mark again.")
@@ -244,7 +276,7 @@ class Controls:
             self.destination = name
             self.armed = True
             for panel in self.panels:
-                panel.show(target if panel.name == name else None, shortcut=anchor is None)
+                panel.show(target if panel.name == name else None)
             self.restart_timer()
         except pointer.Refused as exc:
             self.close(str(exc))
@@ -257,6 +289,7 @@ class Panel:
         self.handlers = [monitor.connect("notify::" + prop, controls.changed)
                          for prop in ("connector", "geometry", "scale-factor", "scale")]
         self.clear = self.surface = None
+        self.quiet = False
         self.win = layer(monitor)
         self.win.set_resizable(False)
         Layer.set_anchor(self.win, Layer.Edge.RIGHT, True)
@@ -268,6 +301,12 @@ class Panel:
         self.win.set_child(box)
         self.label = Gtk.Label(hexpand=True, xalign=.5, width_chars=11)
         box.append(self.label)
+        self.level = Gtk.LevelBar()
+        self.level.set_size_request(32, -1)
+        self.level.set_valign(Gtk.Align.CENTER)
+        self.level.set_tooltip_text("Microphone level")
+        self.level.set_visible(controls.native)
+        box.append(self.level)
         self.clock()
         self.clock_id = GLib.timeout_add(500, self.clock)
         for text, callback in [("Mark", lambda: controls.arm(self.name)), ("Save frame", self.save_time),
@@ -296,7 +335,8 @@ class Panel:
     def clock(self):
         if not self.clear:
             seconds = max(0, int(time.time() - self.controls.started / 1000))
-            self.label.set_text(f"● {seconds // 60:02}:{seconds % 60:02}")
+            self.label.set_text("Mic quiet" if self.quiet and seconds % 4 >= 2 else
+                                f"● {seconds // 60:02}:{seconds % 60:02}")
         return True
 
     def save_time(self):
@@ -337,18 +377,15 @@ class Panel:
             surface.destroy()
             self.win.get_child().set_opacity(1)
 
-    def show(self, target, shortcut=False):
+    def show(self, target):
         self.target = target
         self.rect = target.bounds if target else None
         self.guide_top = self.bottom
-        self.error = self.flash = self.delay = self.anchor = None
-        self.calibrating = self.finishing = False
+        self.error = self.flash = self.delay = None
+        self.calibrating = self.finishing = self.clicked = False
         self.lines = []
         self.line = None
-        # Never pair the previous sample with a pointer that just moved
-        # from a floating toolbar. A stable hover shortcut can pair on enter.
-        self.hint_cursor = self.controls.cursor if (
-            shortcut and target and not self.rect and time.monotonic() - self.controls.stable_since > .10) else None
+        self.hint_cursor = None
         self.pair_at = None
         self.surface = layer(self.monitor)
         for edge in (Layer.Edge.LEFT, Layer.Edge.TOP, Layer.Edge.RIGHT, Layer.Edge.BOTTOM):
@@ -382,25 +419,25 @@ class Panel:
 
     def enter(self, controller, x, y):
         self.motion(controller, x, y)
-        if not self.surface or self.rect or not self.target or self.calibrating:
+        if not self.surface or self.rect or not self.target or not self.finishing:
             return
-        if self.hint_cursor:
-            if self.pair_at and any(abs(a - b) > 2 for a, b in zip(self.pair_at, (x, y))):
-                # The pointer moved while the layer was transparent. Retake
-                # the pair at rest instead of accepting an offset drawing.
-                self.hint_cursor = None
-                self.clear_delay()
-                self.delay = GLib.timeout_add(90, self.finish)
-                return
-            self.rect = window_at_pointer((x, y), self.hint_cursor, self.controls.size,
-                                          self.target.window[2]["window_size"])
-            self.canvas.queue_draw()
-            if self.finishing:
-                self.commit()
+        if not self.hint_cursor or any(abs(a - b) > 2 for a, b in zip(self.pair_at, (x, y))):
+            # The pointer moved between the two observations. Keep the
+            # original gesture and pair again when the pointer comes to rest.
+            self.calibrating = False
+            self.hint_cursor = None
+            self.clear_delay()
+            self.delay = GLib.timeout_add(90, self.finish)
+            return
+        self.rect = window_at_pointer((x, y), self.hint_cursor, self.controls.size,
+                                      self.target.extent)
+        self.canvas.queue_draw()
+        self.commit()
 
     def active(self, gesture):
         return (self.surface and gesture is self.gesture and self.controls.armed
-                and not self.finishing and not self.controls.pending and not self.controls.feedback)
+                and not self.finishing and not self.clicked
+                and not self.controls.pending and not self.controls.feedback)
 
     def begin(self, gesture, x, y):
         if not self.active(gesture):
@@ -416,7 +453,7 @@ class Panel:
         self.clear_delay()
         self.controls.restart_timer()
         if not self.lines:
-            self.at = time.time() * 1000
+            self.at = event_time(gesture)
             try:
                 self.verify()
                 if self.rect:
@@ -432,7 +469,7 @@ class Panel:
         self.error = None
 
     def elapsed(self):
-        return min(120000, max(0, round(time.time() * 1000 - self.at)))
+        return min(120000, max(0, round(event_time(self.gesture) - self.at)))
 
     def update(self, gesture, dx, dy):
         if not self.active(gesture) or not self.line:
@@ -442,7 +479,10 @@ class Panel:
         if max(abs(x - px), abs(y - py)) < (4 if len(self.line) == 1 else 1):
             return
         if sum(map(len, self.lines)) + len(self.line) < 4096:
-            self.line.append((x, y, max(previous, self.elapsed())))
+            elapsed = max(previous, self.elapsed())
+            if elapsed // 1000 > previous // 1000:
+                self.controls.restart_timer()
+            self.line.append((x, y, elapsed))
         self.canvas.queue_draw()
 
     def end(self, gesture, dx, dy):
@@ -470,6 +510,7 @@ class Panel:
         if (len(self.lines) > 1 or len(self.lines[0]) > 1) and len(self.lines) < 64 and sum(map(len, self.lines)) < 4096:
             self.delay = GLib.timeout_add(INK_DELAY, self.finish)
         elif not self.rect:
+            self.clicked = True
             self.delay = GLib.timeout_add(260, self.finish)  # Absorb a double click.
         else:
             self.finish()
@@ -487,8 +528,14 @@ class Panel:
             # the gesture is over let the source receive one hover, then pair
             # that sample with the layer's enter coordinates on this display.
             self.calibrating = True
+            self.measure_from = time.time() * 1000 - self.controls.started
             self.pair_at = self.location
-            self.surface.get_surface().set_input_region(cairo.Region())
+            # Only expose a few pixels at the resting pointer. Moving to a
+            # different control immediately returns input to our shield.
+            region = cairo.Region(cairo.RectangleInt(0, 0, self.canvas.get_width(), self.canvas.get_height()))
+            x, y = self.location
+            region.subtract(cairo.RectangleInt(int(x) - 1, int(y) - 1, 3, 3))
+            self.surface.get_surface().set_input_region(region)
             self.canvas.queue_draw()
             self.delay = GLib.timeout_add(1000, self.missing)
         return False
@@ -643,6 +690,10 @@ def main():
     gi.require_version("Gdk", "4.0")
     from gi.repository import Gdk, GLib, Gtk, Gtk4LayerShell as Layer
 
+    if sys.argv[1:] == ["--check"]:
+        # Check the display and bindings without creating any controls.
+        return int(not Gdk.Display.get_default() or not Layer.is_supported())
+
     # Read commands and samples on the GLib loop.
     channel = sys.stdin.buffer.raw
 
@@ -658,6 +709,8 @@ def main():
       window { background: transparent; box-shadow: none; }
       .panel { background: #102b30; color: white; padding: 6px 8px; border-radius: 12px; }
       .panel label { font-weight: bold; }
+      .panel levelbar block.filled { background: #44bd96; }
+      .panel levelbar block.empty { background: #698386; }
       .panel button { background: #315157; color: white; border: 0; padding: 5px 10px; }
       .light .panel { background: #f5f7f6; color: #172f30; box-shadow: inset 0 0 0 1px #819793; }
       .light .panel button { background: #dcebe7; color: #172f30; }
@@ -702,7 +755,8 @@ def main():
                 elif "feedback" in update:
                     controls.notify(update["feedback"])
                 elif "sample" in update:
-                    controls.sample(update["size"], update["cursor"])
+                    controls.sample(update["size"], update["cursor"], update["sample"])
+                    controls.microphone(update["level"], update["quiet"])
                 else:
                     controls.confirm(update["output"], update["reply"])
             return True
@@ -716,4 +770,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

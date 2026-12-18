@@ -20,6 +20,7 @@ jobs:
           brew install python ffmpeg whisper.cpp
           python3 -m venv "$RUNNER_TEMP/qa"
           "$RUNNER_TEMP/qa/bin/python" -m pip install numpy playwright
+          "$RUNNER_TEMP/qa/bin/python" -m playwright install --no-shell chromium
           echo "$RUNNER_TEMP/qa/bin" >> "$GITHUB_PATH"
       - run: ./check.sh
       - name: Check a clean install in a temporary home
@@ -31,6 +32,9 @@ jobs:
           "$app/pointtake-capture" --check
           test -x "$app/pointtake-start-key"
           test -x "$HOME/.local/bin/pointtake"
+          "$HOME/.local/bin/pointtake" doctor | python3 -c 'import json, sys
+          status = json.load(sys.stdin)
+          assert status["desktop"] == "ready" and status["controls"] and status["transcription"], status'
           test -x "$HOME/Applications/Pointtake.app/Contents/MacOS/applet"
           test -L "$app/whisper-cli"
           test "$app/whisper-cli" -ef "$(command -v whisper-cli)"
@@ -46,3 +50,5 @@ jobs:
         run: |
           python tests/library.py
           python tests/capture.py
+          python tests/footage.py
+          python tests/tabs.py

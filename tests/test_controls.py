@@ -88,6 +88,16 @@ class ControlTests(unittest.TestCase):
             with self.assertRaises(pointer.Refused):
                 controls.position(rect, 159, 290)
 
+    def test_press_uses_input_time_across_timestamp_wrap(self):
+        gesture = Mock()
+        with patch.object(controls.time, "time", return_value=10), \
+                patch.object(controls.time, "monotonic", return_value=0.012):
+            gesture.get_current_event_time.return_value = 2**32 - 40
+            self.assertEqual(controls.event_time(gesture), 9948)
+            for value in (0, 11000, 2**32 - 3000):
+                gesture.get_current_event_time.return_value = value
+                self.assertEqual(controls.event_time(gesture), 10000)
+
     def test_time_and_stop_from_bar_do_not_need_alignment(self):
         with patch.object(controls.time, "time", return_value=2.5):
             self.left.save_time()
@@ -167,15 +177,37 @@ class ControlTests(unittest.TestCase):
         mark = json.loads(self.send.call_args.args[0])
         self.assertEqual((mark["x"], mark["y"]), (.25, .25))
 
-    def test_keyboard_arm_uses_stationary_cursor_on_source_display(self):
+    def test_decorated_window_uses_stream_origin_and_scale_even_when_floating(self):
+        layout = self.ipc["Windows"][1]["layout"]
+        layout.update(tile_pos_in_workspace_view=[26, 35], window_offset_in_tile=[0, 0])
+        # A client shadow extends beyond the logical 960 x 624 area.
+        # The captured box starts at (12, 21), including the extra margin.
+        self.session.sample([1482, 978], None)
+        self.session.arm("left")
+        self.assertIsNone(self.right.rect)
+        self.click(self.right, 259, 347, 247, -163)
+        self.calibrate(self.right, 506, 184, [741, 244.5])
+        event = json.loads(self.send.call_args.args[0])
+        self.assertEqual((event["x"], event["y"]), (.25, .5))
+        self.assertEqual(event["strokes"][0][-1][:2], [.5, .25])
+        self.assertEqual(event["size"], [1482, 978])
+
+    def test_keyboard_arm_never_pairs_a_new_click_with_the_previous_hover(self):
         self.session.sample(FRAME, [240, 156])
-        self.session.stable_since -= 1
         self.session.arm(None)
         self.right.enter(None, 400, 290)
-        self.assertEqual(self.right.rect, (160, 134, 960, 624))
+        self.assertIsNone(self.right.rect)
         self.click(self.right, 640, 446)
+        self.click(self.right, 647, 450)
+        self.right.finish()
+        self.session.sample(FRAME, [240, 156], self.right.measure_from - 1)
+        self.assertTrue(self.right.calibrating)
+        self.session.sample(FRAME, [480, 312], self.right.measure_from + 1)
+        self.right.enter(None, 640, 446)
         event = json.loads(self.send.call_args.args[0])
         self.assertEqual((event["x"], event["y"]), (.5, .5))
+        self.assertNotIn("strokes", event)
+        self.send.assert_called_once()
 
     def test_verified_positions_need_no_preview_even_if_tiled_or_unfocused(self):
         self.session.source = [1, 8]

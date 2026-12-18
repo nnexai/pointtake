@@ -325,7 +325,8 @@ class LocalServerTests(unittest.TestCase):
             recognize.assert_called_once()
         self.assertFalse((folder / "export").exists())
         result = json.loads(self.request(path + "transcript"))
-        self.assertEqual(result["speech"]["segments"], [row])
+        self.assertEqual(result["speech"]["segments"], [dict(row, marks=[1])])
+        self.assertEqual(media.saved(folder)["speech"]["segments"], [row])
         self.assertEqual(result["revision"], "1/0")
         self.assertTrue(app.describe(folder)["transcribed"])
         with patch.object(media, "export") as export:

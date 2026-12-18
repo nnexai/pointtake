@@ -11,7 +11,7 @@ func checkControls() throws {
     guide.send = { messages.append($0) }
     guide.started = Date().timeIntervalSince1970
     guide.size = [1280, 720]
-    guide.show(on: screen)
+    guide.show(on: screen, native: true)
     defer {
         guide.closeGuide("")
         guide.bar.orderOut(nil)
@@ -77,6 +77,10 @@ func checkControls() throws {
     var layout = [home, left, below]
     guide.displays = { layout }
     let origin = guide.bar.frame.origin
+    guide.receive(["sample": 8000, "size": [1280, 720], "level": 0.63])
+    precondition(guide.level.doubleValue == 0.63)
+    guide.receive(["sample": 16000, "size": [1280, 720], "level": 0.0, "quiet": true])
+    precondition(guide.level.toolTip?.contains("quiet") == true)
     guide.receive(["arm": true])
     precondition(guide.views.isEmpty && messages.isEmpty) // no inferred display
     sample([-1280, 120, 1280, 720])

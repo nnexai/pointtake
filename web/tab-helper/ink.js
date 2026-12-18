@@ -1,8 +1,14 @@
 'use strict';
 
+function inputTime(event) {
+  const at = Math.round(performance.timeOrigin + event.timeStamp);
+  const now = Date.now();
+  return Math.abs(now - at) < 1500 ? at : now;
+}
+
 // Coordinates stay in the picture's space. A circle can end exactly at its
 // starting point, so classify by the entire path, never by the release alone.
-function drawStrokes(canvas, strokes, {w, h, left, top}) {
+function drawStrokes(canvas, strokes, {w, h, left, top}, elapsed = Infinity) {
   const ctx = canvas.getContext('2d');
   ctx.setTransform(devicePixelRatio, 0, 0, devicePixelRatio, 0, 0);
   ctx.clearRect(0, 0, canvas.width, canvas.height);
@@ -12,14 +18,24 @@ function drawStrokes(canvas, strokes, {w, h, left, top}) {
     ctx.lineWidth = width;
     for (const line of strokes) {
       ctx.beginPath();
-      for (const [x, y] of line) ctx.lineTo(left + x * w, top + y * h);
+      if (line.length === 1 && line[0][2] <= elapsed) {
+        ctx.arc(left + line[0][0] * w, top + line[0][1] * h, width / 2, 0, 2 * Math.PI);
+        ctx.fillStyle = color;
+        ctx.fill();
+        continue;
+      }
+      for (const [x, y, ms] of line) {
+        if (ms > elapsed) break;
+        ctx.lineTo(left + x * w, top + y * h);
+      }
       ctx.stroke();
     }
   }
 }
 
 function collectInk(canvas, box, submit, cancel, draft) {
-  let strokes = [], start = 0, pointer = null, timer, rect;
+  const strokes = [];
+  let start = 0, pointer = null, timer, rect, total = 0;
   const controller = new AbortController();
   const on = (name, fn) => canvas.addEventListener(name, fn, {signal: controller.signal});
   const xy = event => {
@@ -46,31 +62,39 @@ function collectInk(canvas, box, submit, cancel, draft) {
     const [x, y] = xy(event);
     const line = strokes.at(-1), [u, v] = line.at(-1);
     if (Math.max(Math.abs(x - u) * rect.w, Math.abs(y - v) * rect.h) < (line.length === 1 ? 4 : 1)) return;
-    if (strokes.reduce((n, p) => n + p.length, 0) >= 4096) return;
+    if (total >= 4096) return;
     const clamp = value => Math.max(0, Math.min(1, value));
-    line.push([clamp(x), clamp(y), Math.min(120000, Math.max(line.at(-1)[2], Date.now() - start))]);
-    display();
+    line.push([clamp(x), clamp(y), Math.min(120000, Math.max(line.at(-1)[2], inputTime(event) - start))]);
+    total++;
   };
   on('pointerdown', event => {
     if (!event.isTrusted || event.button !== 0 || pointer !== null) return;
-    if (strokes.reduce((n, p) => n + p.length, 0) >= 4096) return finish();
+    if (total >= 4096) return finish();
     rect = box();
     const [x, y] = xy(event);
     if (!(x >= 0 && x <= 1 && y >= 0 && y <= 1)) return;
     clearTimeout(timer);
-    if (!strokes.length) start = Date.now();
+    if (!strokes.length) start = inputTime(event);
     pointer = event.pointerId;
     canvas.setPointerCapture(pointer);
-    const elapsed = strokes.length ? Math.max(strokes.at(-1).at(-1)[2], Date.now() - start) : 0;
+    const elapsed = strokes.length ? Math.max(strokes.at(-1).at(-1)[2], inputTime(event) - start) : 0;
     strokes.push([[x, y, Math.min(120000, elapsed)]]);
+    total++;
   });
-  on('pointermove', move);
+  on('pointermove', event => {
+    if (event.pointerId !== pointer) return;
+    const previous = total;
+    for (const sample of event.getCoalescedEvents?.() || []) move(sample);
+    move(event);
+    if (total !== previous) display();
+  });
   on('pointerup', event => {
     if (event.pointerId !== pointer) return;
     move(event);
     pointer = null;
-    if (strokes.length >= 64 || (strokes.length === 1 && strokes[0].length === 1)) finish();
+    if (total >= 4096 || strokes.length >= 64 || (strokes.length === 1 && strokes[0].length === 1)) finish();
     else {
+      display();
       const [x, y] = strokes[0][0];
       draft?.({at: start, x, y, strokes});
       timer = setTimeout(finish, 650);

@@ -1,6 +1,7 @@
 """Local processing. All times in the public files are milliseconds."""
 import bisect
 import ctypes
+import fcntl
 import hashlib
 import html
 import json
@@ -8,12 +9,26 @@ import os
 import re
 import subprocess
 import sys
+from contextlib import contextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 import annotations
 
 APP = Path(__file__).resolve().parent
+
+
+@contextmanager
+def exclusive(folder):
+    """The CLI and the local server share a library, even across processes."""
+    fd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if not os.path.samestat(os.fstat(fd), folder.stat(follow_symlinks=False)):
+            raise FileNotFoundError
+        yield
+    finally:
+        os.close(fd)
 
 
 def run(*args):
@@ -181,10 +196,109 @@ def select_frame(times, ms):
     return times[max(0, bisect.bisect_right(times, ms) - 1)]
 
 
-def screenshot(video, path, ms, mark=None):
+def align_resize(marks, viewports, frames):
+    """Keep a gesture on the right side of a tab resize.
+
+    The tab and Chrome's encoder use different clock origins. An event a few
+    ms before a resize can otherwise land on the first frame of the new size.
+    Only adjust across a nearby, observed change to the matching aspect.
+    """
+    sizes = []
+    starts = []
+    for frame in frames:
+        size = frame["width"], frame["height"]
+        if not sizes or sizes[-1] != size:
+            sizes.append(size)
+            starts.append(round(float(frame["pts_time"]) * 1000))
+    if len(starts) < 2:
+        return []
+    for index, (width, height) in viewports.items():
+        mark = marks[int(index)]
+        at = mark["ms"]
+        i = max(0, bisect.bisect_right(starts, at) - 1)
+
+        def matches(n):
+            w, h = sizes[n]
+            return abs(w * height - h * width) <= 2 * max(width, height)
+
+        if matches(i):
+            continue
+        nearby = []
+        if i and matches(i - 1):
+            nearby.append(starts[i] - 1)
+        if i + 1 < len(starts) and matches(i + 1):
+            nearby.append(starts[i + 1])
+        if nearby:
+            closest = min(nearby, key=lambda t: abs(at - t))
+            if 0 <= closest and abs(at - closest) <= 250:
+                mark["press_ms"] = at
+                mark["ms"] = closest
+    return starts[1:]
+
+
+def keyframes(video):
+    return json.loads(run("ffprobe", "-v", "error", "-select_streams", "v:0", "-skip_frame", "nokey",
+                          "-show_entries", "frame=pts_time,width,height", "-of", "json", video))["frames"]
+
+
+def align_tab(video, info):
+    viewports = info.pop("viewports", None)
+    if viewports:
+        try:
+            frames = keyframes(video)
+            resizes = align_resize(info["marks"], viewports, frames)
+            if resizes:
+                info["resizes"] = resizes
+                annotations.limit_overlays(info["marks"], resizes)
+        except (OSError, subprocess.SubprocessError, ValueError, TypeError, KeyError, IndexError):
+            pass  # The original time remains valid if dimensions are unavailable.
+    info["marks"].sort(key=lambda m: m["ms"])
+
+
+def clip(video, path, start, end, marks):
+    """Include the picture already on screen at start, even in a long pause."""
+    first = select_frame(frame_times(video), start)
+    seek = max(0, min(start, first - 1))
+    lead, length = (start - seek) / 1000, (end - start) / 1000
+    layouts = keyframes(video)
+    boundaries = [round(float(f["pts_time"]) * 1000) for f in layouts]
+
+    def size(ms):
+        frame = layouts[max(0, bisect.bisect_right(boundaries, ms) - 1)]
+        return frame["width"], frame["height"]
+
+    # A single VP8 encoder has a fixed canvas. Preserve the aspect of every
+    # subsequent tab size and transform the sidecar coordinates with it.
+    w, h = size(first)
+    w, h = max(2, w // 2 * 2), max(2, h // 2 * 2)
+    picture = (f"setpts='if(lt(PTS*TB,{(first - seek + 2)/1000}),0,max(0,PTS-{lead}/TB))',"
+               f"scale={w}:{h}:force_original_aspect_ratio=decrease:force_divisible_by=2,"
+               f"pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar=1")
+    audio = (f"asetpts=PTS-{lead}/TB,aresample=48000:async=1:first_pts=0,"
+             f"apad=whole_dur={length},atrim=duration={length}")
+    ffmpeg("-ss", str(seek / 1000), "-i", video, "-t", str(length), "-map", "0:v:0", "-map", "0:a:0",
+           "-vf", picture, "-af", audio, "-c:v", "libvpx", "-deadline", "realtime", "-cpu-used", "4",
+           "-b:v", "1500k", "-c:a", "libopus", "-b:a", "48k", path)
+    frame_times(path)  # Reject a container with no actual pictures.
+    return [dict(annotations.transform(m, size(m["ms"]), (w, h)), clip_ms=m["ms"] - start)
+            for m in marks if start <= m["ms"] < end]
+
+
+def frame_input(video, ms):
+    # A one-millisecond margin covers sub-ms MP4 timestamps. Disable FFmpeg's
+    # default conversion to the previous keyframe's size on a resolution change.
+    return ("-ss", str(max(0, ms - 1) / 1000), "-i", video, "-noautoscale", "-frames:v", "1")
+
+
+def still(video, ms):
+    return run("ffmpeg", "-nostdin", "-v", "error", *frame_input(video, ms),
+               "-c:v", "png", "-compression_level", "1", "-f", "image2pipe", "-")
+
+
+def screenshot(video, path, ms, mark=None, *, cursor=None):
     """Seek to a real presentation timestamp. Ink is a separate, optional layer."""
-    args = ("-ss", str(max(0, ms - 1) / 1000), "-i", video, "-frames:v", "1")
-    if not mark:
+    args = frame_input(video, ms)
+    if not mark and not cursor:
         ffmpeg(*args, "-q:v", "2", path)
     else:
         frame = run("ffmpeg", "-nostdin", "-v", "error", *args, "-vcodec", "ppm",
@@ -194,7 +308,7 @@ def screenshot(video, path, ms, mark=None):
         if header != b"P6" or maxval != b"255" or len(rgb) != w*h*3:
             raise ValueError("Invalid picture")
         pixels = bytearray(rgb)
-        annotations.draw(pixels, w, h, mark if isinstance(mark, list) else [mark])
+        annotations.draw(pixels, w, h, [mark] if isinstance(mark, dict) else mark or [], cursor)
         subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24",
                         "-s", f"{w}x{h}", "-i", "pipe:0", "-frames:v", "1", "-q:v", "2", path],
                        input=pixels, stderr=subprocess.DEVNULL, check=True)
@@ -205,7 +319,7 @@ def screenshot(video, path, ms, mark=None):
 def link_marks(rows, marks):
     for number, mark in enumerate(marks, 1):
         mark.update(id=number, image=f"mark-{number:03}.jpg")
-        ms = mark["ms"]
+        ms = mark.get("press_ms", mark["ms"])
         if rows:
             # Whisper can extend the preceding segment through a pause. A click
             # at the onset of speech can slightly precede the next timestamp.
@@ -222,9 +336,68 @@ def link_marks(rows, marks):
                 mark["segment"] = index + 1
 
 
+REPORT_VERSION = 3
+
+
+def mark_label(mark):
+    kind = "Frame" if mark.get("kind") == "frame" else "Drawing" if "strokes" in mark else "Mark"
+    return f"{kind} {mark['id']}"
+
+
+def spread(items, count):
+    """Keep both ends of a long sequence and sample evenly in between."""
+    if len(items) <= count:
+        return items
+    if count <= 1:
+        return items[:count]
+    return [items[round(i * (len(items) - 1) / (count - 1))] for i in range(count)]
+
+
+def highlights(marks, scenes):
+    # Reserve room for screen changes that the speaker didn't mark.
+    seen = {m["frame_ms"] for m in marks}
+    other = [s for s in scenes if s["frame_ms"] not in seen]
+    chosen = spread(marks, 12 - min(4, len(other)))
+    items = [(m["ms"], mark_label(m), m["image"]) for m in chosen]
+    items.extend((s["frame_ms"], "Scene", s["image"]) for s in spread(other, 12 - len(items)))
+    return sorted(items)
+
+
+def contact_sheet(dest, items):
+    """A single timestamped image for a first look. Individual files stay full size."""
+    n = len(items)
+    if n < 2 or not all((dest / name).is_file() and (dest / name).stat().st_size for _, _, name in items):
+        return None
+    cols = 2 if n in (2, 4) else 3
+    w, h, top = 480, 288, 40
+    inputs, filters, boxes = [], [], []
+    for i, (ms, label, name) in enumerate(items):
+        inputs.extend(("-threads", "1", "-i", dest / name))
+        # Only internally generated labels and numbers go into FFmpeg syntax.
+        stamp = timestamp(ms).replace(":", r"\:")
+        color = "0xffcc48" if label.startswith(("Mark ", "Drawing ", "Frame ", "Selected")) else "0x81daca"
+        filters.append(
+            f"[{i}:v]scale={w-16}:{h}:force_original_aspect_ratio=decrease:force_divisible_by=2,"
+            f"pad={w}:{h+top+8}:(ow-iw)/2:{top}+({h}-ih)/2:0x102529,setsar=1,"
+            f"drawbox=x=12:y=13:w=4:h=15:color={color}:t=fill,"
+            f"drawtext=font=sans:text='{label}':x=24:y=12:fontsize=16:fontcolor={color},"
+            f"drawtext=font=monospace:text='{stamp}':x=w-text_w-14:y=12:fontsize=16:fontcolor=white[s{i}]")
+        boxes.append(f"{(i % cols) * w}_{(i // cols) * (h + top + 8)}")
+    filters.append("".join(f"[s{i}]" for i in range(n)) +
+                   f"xstack=inputs={n}:layout={'|'.join(boxes)}:fill=0x102529[sheet]")
+    target = dest / "contact.jpg"
+    try:
+        ffmpeg(*inputs, "-filter_complex_threads", "1", "-filter_complex", ";".join(filters),
+               "-map", "[sheet]", "-frames:v", "1", "-q:v", "3", target)
+    except subprocess.CalledProcessError:
+        target.unlink(missing_ok=True)  # Some FFmpeg builds ship without drawtext.
+    if target.is_file():
+        return {"image": target.name, "items": [name for _, _, name in items]}
+
+
 def write_report(dest, rows, marks, overview, engine="small", requested="small", transcript_version=0,
-                 *, edit=0, scenes=(), track=(), take=None):
-    report = {"segments": rows, "marks": marks, "overview": overview,
+                 *, edit=0, scenes=(), track=(), take=None, sheet=None):
+    report = {"format": REPORT_VERSION, "segments": rows, "marks": marks, "overview": overview,
               "engine": engine, "requested_engine": requested, "transcript_version": transcript_version}
     if edit:
         report["edit"] = edit
@@ -234,24 +407,29 @@ def write_report(dest, rows, marks, overview, engine="small", requested="small",
         report["pointer"] = track
     if take:
         report["take"] = take
+    if sheet:
+        report["contact_sheet"] = sheet
     (dest / "timeline.json").write_text(json.dumps(report, indent=2, ensure_ascii=False))
-    lines = ["# Walkthrough", "", "## Speech", ""]
-
+    lines = ["# Walkthrough", ""]
     if take:
-        lines[2:2] = [f"Local recording `{take}`. Use `pointtake frame {take} --at MM:SS` "
-                      f"or `pointtake clip {take} --from MM:SS --to MM:SS` to inspect any moment.", ""]
+        lines += [f"Local recording `{take}`. Inspect speech, marks and nearby frames at any time "
+                  f"with `pointtake context {take} --at MM:SS`. "
+                  f"For motion and audio use `pointtake clip {take} --from MM:SS --to MM:SS`.", ""]
     if scenes:
-        lines[2:2] = ["## Visual timeline", "",
-                      " · ".join(f"[{timestamp(s['frame_ms'])}]({s['image']})" for s in scenes), ""]
-
-    def label(mark):
-        return ("Frame" if mark.get("kind") == "frame" else "Drawing" if "strokes" in mark else "Mark") + f" {mark['id']}"
+        lines += ["## Visual timeline", ""]
+    if sheet:
+        lines += [f"[Open the timestamped contact sheet]({sheet['image']})", ""]
+    if scenes:
+        lines += [" · ".join(f"[{timestamp(s['frame_ms'])}]({s['image']})" for s in scenes), ""]
+    lines += ["## Speech", ""]
+    if not rows:
+        lines += ["No speech detected."]
 
     for i, row in enumerate(rows, 1):
-        links = " ".join(f"[{label(marks[n-1])}]({marks[n-1]['image']})" for n in row["marks"])
+        links = " ".join(f"[{mark_label(marks[n-1])}]({marks[n-1]['image']})" for n in row["marks"])
         start, end = timestamp(row["start_ms"]), timestamp(row["end_ms"])
         # Keep recognized speech literal even in a Markdown preview.
-        speech = html.escape(row["text"]).replace("[", "&#91;").replace("]", "&#93;")
+        speech = html.escape(" ".join(row["text"].split())).replace("[", "&#91;").replace("]", "&#93;")
         lines.append(f"{i}. **{start} – {end}** {speech} {links}".rstrip())
     lines.extend(["", "## Selected frames", "",
                   "Positions are percentages from the left and top. Speech links are approximate.", ""])
@@ -259,7 +437,7 @@ def write_report(dest, rows, marks, overview, engine="small", requested="small",
         ref = f"speech {m['segment']}" if "segment" in m else "no nearby speech"
         location = ("whole frame" if m.get("kind") == "frame" else
                     f"at ({m['x']:.1%}, {m['y']:.1%})")
-        lines.append(f"- [{timestamp(m['ms'])} · {label(m)}]({m['image']}) {location} · {ref}")
+        lines.append(f"- [{timestamp(m['ms'])} · {mark_label(m)}]({m['image']}) {location} · {ref}")
     if overview:
         lines.append(f"- [Midpoint]({overview['image']}) at {timestamp(overview['frame_ms'])}")
     (dest / "walkthrough.md").write_text("\n".join(lines) + "\n")
@@ -372,22 +550,87 @@ def recognize(folder, requested):
         return speech
 
 
+def distinct_scenes(samples, limit):
+    """Prefer visually different states over many copies of one static page.
+
+    Compare tiny RGB pictures. A change of roughly one percent of the page
+    can matter (a menu or an error), while minor codec noise usually doesn't.
+    """
+    def difference(a, b):
+        return sum(abs(x - y) for x, y in zip(a, b)) / len(a)
+
+    states = []
+    for ms, image in samples:
+        if not states or difference(states[-1][2], image) >= 1.5:
+            states.append([ms, ms, image])
+        else:
+            states[-1][1] = ms
+    if not states:
+        return []
+
+    # Greedy farthest-point sampling. Reward a view that remained visible
+    # and parts of the take we haven't covered, without dropping short views.
+    selected = []
+    candidates = [list(state) + [float("inf"), float("inf")] for state in states]
+    pick = candidates[0]
+    while len(selected) < limit:
+        start, end, image = pick[:3]
+        selected.append(start + min(250, (end - start) // 2))
+        remaining = []
+        for item in candidates:
+            distance = min(item[3], difference(image, item[2]))
+            if distance < 1.5:
+                continue
+            item[3] = distance
+            item[4] = min(item[4], abs(start - item[0]))
+            remaining.append(item)
+        if not remaining:
+            break
+        candidates = remaining
+
+        def rank(item):
+            begin, end, _, distance, gap = item
+            return distance * (1 + min(end - begin, 1000) / 1500) * (1 + min(gap, 5000) / 5000)
+
+        pick = max(candidates, key=rank)
+    return sorted(selected)
+
+
+def scene_times(video, times, limit):
+    # Bound thumbnail analysis to about 21 MB, even for long recordings.
+    # Only use packet-to-image correspondence if the decoder agrees.
+    step = (len(times) + 11999) // 12000
+    size = 32 * 18 * 3
+    try:
+        images = run("ffmpeg", "-nostdin", "-v", "error", "-i", video, "-map", "0:v:0",
+                     "-vf", f"select='not(mod(n,{step}))',scale=32:18:flags=area,format=rgb24",
+                     "-fps_mode", "passthrough", "-f", "rawvideo", "-")
+        if len(images) == len(times[::step]) * size:
+            samples = ((ms, images[i*size:(i+1)*size]) for i, ms in enumerate(times[::step]))
+            return distinct_scenes(samples, limit)
+    except subprocess.CalledProcessError:
+        pass  # Older FFmpeg builds may not support -fps_mode.
+    count = min(limit, max(2, 1 + times[-1] // 5000))
+    return [times[-1] * (i + .5) / count for i in range(count)]
+
+
 def storyboard(video, times, dest, limit=8):
-    """Cover the full take, even long intervals without marks or speech."""
+    """Include changes even if nobody marked them or spoke."""
     if len(times) < 3 or times[-1] < 1000:
         return []
-    count = min(limit, max(2, 1 + times[-1] // 5000))
-    chosen = sorted({select_frame(times, times[-1] * (i + .5) / count) for i in range(count)})
+    chosen = sorted({select_frame(times, ms) for ms in scene_times(video, times, limit)})
     scenes = []
     for i, ms in enumerate(chosen, 1):
         name = f"scene-{i:02}.jpg"
-        ffmpeg("-ss", str(max(0, ms - 1) / 1000), "-i", video, "-vf",
-               "scale='min(720,iw)':-2", "-frames:v", "1", "-q:v", "3", dest / name)
+        ffmpeg(*frame_input(video, ms), "-vf", "scale='min(720,iw)':-2", "-q:v", "3", dest / name)
+        if not (dest / name).is_file():
+            raise ValueError("Missing timeline frame")
         scenes.append({"frame_ms": ms, "image": name})
     return scenes
 
 
 def export(folder, marks, requested):
+    marks = annotations.normalized(marks)
     state = saved(folder)
     if state.get("unreadable"):
         raise ValueError
@@ -411,7 +654,13 @@ def export(folder, marks, requested):
             screenshot(video, dest / overview["image"], ms, None)
         version, exported = versions(folder)
         scenes = storyboard(video, times, dest)
+        track = annotations.read_track(folder)
+        for scene in scenes:
+            if point := annotations.pointer_at(track, scene["frame_ms"]):
+                scene["pointer"] = point
+        sheet = contact_sheet(dest, highlights(marks, scenes))
         write_report(dest, rows, marks, overview, speech["engine"], speech["requested_engine"], version,
-                     edit=edit_number(folder), scenes=scenes, track=annotations.read_track(folder), take=folder.name)
+                     edit=edit_number(folder), scenes=scenes, track=track, take=folder.name, sheet=sheet)
         target = folder / export_name(exported + 1)
         rename_new(dest, target)
+        return target

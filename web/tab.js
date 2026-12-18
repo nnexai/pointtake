@@ -7,39 +7,38 @@ const helperId = 'kcafkajckboofmpfikkchimlchkfkbde';
 function linkTab(c, track) {
   if (!c.tab || !window.chrome?.runtime?.connect || !track.getCaptureHandle) return;
   const port = chrome.runtime.connect(helperId, {name: 'pointtake'});
-  const recent = [], unsaved = [];
-  let connected = false, draft, heartbeat, flushTimer;
+  const unsaved = [];
+  let connected = false, draft, heartbeat, flushTimer, drained, last, shortcut;
   const handle = () => {
-    if (connected) port.postMessage({handle: track.getCaptureHandle()?.handle || ''});
+    if (connected && !c.stopping) port.postMessage({handle: track.getCaptureHandle()?.handle || ''});
   };
   const flush = () => {
     if (unsaved.length) enqueue(c, 'cursor', JSON.stringify(unsaved.splice(0)));
   };
   const append = (at, pos) => {
     const ms = Math.max(0, Math.round(at - c.epoch));
-    const last = recent.at(-1);
+    if (pos && !pos.every(n => n >= 0 && n <= 1)) return;
+    if (pos) pos = pos.map(n => +n.toFixed(6));
     if (last && (ms < last[0] || (!pos && last.length === 1) ||
         (pos && last[1] === pos[0] && last[2] === pos[1]))) return;
-    if (pos && !pos.every(n => n >= 0 && n <= 1)) return;
-    const entry = pos ? [ms, ...pos.map(n => +n.toFixed(6))] : [ms];
-    recent.push(entry);
-    unsaved.push(entry);
-    while (recent.length > 1 && recent[1][0] < ms - 2500) recent.shift();
+    last = pos ? [ms, ...pos] : [ms];
+    unsaved.push(last);
     if (unsaved.length >= 100) flush();
   };
-  const save = ({at, x, y, strokes}, token) => {
-    draft = null;
+  const save = ({at, x, y, strokes, viewport}, token) => {
+    if (!token) draft = null;
     const ms = at - c.epoch;
     if (ms < 0 || ![x, y].every(n => n >= 0 && n <= 1)) return;
-    addMark(c, ms, x, y, token, strokes);
+    addMark(c, ms, x, y, token, strokes, viewport);
     c.pending.then(() => {
-      if (connected && c.linked) port.postMessage({action: c.failed ? 'failed' : 'saved'});
+      if (connected && c.linked && !c.stopping) port.postMessage({action: c.failed ? 'failed' : 'saved'});
     });
   };
   function linked(value) {
     if (c.linked === value) return;
     if (!value) {
       if (draft) save(draft);
+      shortcut = null;
       append(Date.now(), null);
       flush();
     }
@@ -50,13 +49,22 @@ function linkTab(c, track) {
     }
   }
   c.hover = (at, token) => {
-    const sample = recent.findLast(p => p[0] <= at - c.epoch);
-    if (sample?.length === 3 && c.linked) save({at, x: sample[1], y: sample[2]}, token);
-    else error('Move the pointer into the linked tab to mark.');
+    if (!c.linked || !connected) return;
+    shortcut = {at, token};
+    port.postMessage({action: 'point', at});
   };
   c.arm = () => { if (c.linked && connected) port.postMessage({action: 'arm'}); };
+  c.flushTab = () => {
+    if (!connected || !c.linked) return;
+    return new Promise(resolve => {
+      const timeout = setTimeout(resolve, 450);
+      drained = () => { clearTimeout(timeout); resolve(); };
+      try { port.postMessage({action: 'flush'}); } catch { drained(); }
+    });
+  };
   c.detach = () => {
     connected = false;
+    drained?.();
     clearInterval(heartbeat);
     clearInterval(flushTimer);
     track.removeEventListener('capturehandlechange', handle);
@@ -70,7 +78,8 @@ function linkTab(c, track) {
     c.detach?.();
   });
   port.onMessage.addListener(msg => {
-    if (c !== capture || c.stopping) return;
+    if (c !== capture || (c.stopping && !drained)) return;
+    if (msg.flushed) return drained?.();
     if (msg.ready) {
       connected = true;
       handle();
@@ -81,6 +90,11 @@ function linkTab(c, track) {
     else if (c.linked) {
       if ('draft' in msg) draft = msg.draft;
       if ('pointer' in msg) append(msg.at, msg.pointer);
+      if (msg.hover) {
+        const token = msg.hover.at === shortcut?.at ? shortcut.token : undefined;
+        if (token) shortcut = null;
+        save(msg.hover, token);
+      }
       if (msg.mark) save(msg.mark);
     }
   });

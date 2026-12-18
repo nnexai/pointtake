@@ -12,7 +12,7 @@ if (location.hash) {
   history.replaceState(null, '', '/');
 }
 const base = '/' + sessionStorage.token + '/';
-let takes = [], current, capture, saved, processing = false, busy = false;
+let takes = [], current, capture, saved, selectedMark, processing = false, busy = false;
 
 async function api(path, body) {
   const res = await fetch(base + path, body === undefined ? {} : {method: 'POST', body});
@@ -29,7 +29,7 @@ function lock(value) {
   busy = value;
   for (const button of sourceButtons) button.disabled = busy;
   for (const id of ['newTake', 'desktop', 'park', 'addMark', 'recover', 'transcribe', 'export', 'engine', 'folder',
-    'original', 'openExport', 'trash', 'remove', 'undo', 'copyPath']) $(id).disabled = busy;
+    'original', 'openExport', 'trash', 'remove', 'undo', 'copyPath', 'agent', 'copyMoment']) $(id).disabled = busy;
   for (const row of document.querySelectorAll('#marks button, #speech button')) {
     row.disabled = !current?.ready || (busy && !processing);
   }
@@ -42,10 +42,11 @@ function time(ms) {
     + '.' + String(Math.floor(ms / 100) % 10);
 }
 
-function jump(ms) {
+function jump(ms, mark) {
   if (capture) return;
   endInk();
   video.pause();
+  selectedMark = mark;
   video.currentTime = seekTime(ms) / 1000;
 }
 
@@ -69,20 +70,62 @@ function listMarks() {
   $('marks').replaceChildren();
   $('heading').textContent = 'Marks' + (current ? ' · ' + current.marks.length : '');
   if (!current?.marks.length) {
-    $('marks').textContent = capture ? 'Hover and press the mark shortcut, or choose Save frame.' :
-      'No marks in this recording.';
+    $('marks').textContent = capture ? 'Your marks will appear here.' :
+      'No marks. Explore the full video using the timeline.';
     return;
   }
   current.marks.forEach((m, i) => {
     const label = m.x === undefined ? 'Frame' : m.strokes ? 'Drawing' : 'Mark';
-    row($('marks'), m.ms, label + ' ' + (i + 1));
+    const button = row($('marks'), m.ms, label + ' ' + (i + 1));
+    button.onclick = () => {
+      jump(m.ms, m);
+      reveal($('speech').children[button.dataset.segment], true);
+    };
+  });
+}
+
+// Keep playback in view while following a long take. Scrolling either list
+// directly should never move the other list or the surrounding page.
+function reveal(button, force = false) {
+  if (!button || button.hidden) return;
+  const list = button.parentElement;
+  if (!force && (list.matches(':hover') || list.matches(':focus-within'))) return;
+  const rect = button.getBoundingClientRect(), box = list.getBoundingClientRect();
+  if (rect.top < box.top || rect.bottom > box.bottom) {
+    list.scrollTop += rect.top - box.top - Math.max(0, (box.height - rect.height) / 2);
+  }
+}
+
+function speechRows(segments) {
+  const marks = $('marks').children;
+  for (const mark of marks) {
+    mark.querySelector('.excerpt')?.remove();
+    delete mark.dataset.segment;
+    mark.removeAttribute('title');
+  }
+  segments.forEach((segment, i) => {
+    const button = row($('speech'), segment.start_ms, segment.text);
+    if (!segment.marks.length) return;
+    button.firstChild.textContent += ' · ' + segment.marks.map(id => '#' + id).join(' ');
+    for (const id of segment.marks) {
+      const mark = marks[id - 1];
+      if (!mark) continue;
+      const excerpt = document.createElement('span');
+      excerpt.className = 'excerpt';
+      excerpt.textContent = mark.title = segment.text;
+      mark.dataset.segment = i;
+      mark.append(excerpt);
+    }
   });
 }
 
 // Object-fit contains the picture inside the video element, possibly with bars.
 function picture(player) {
-  const scale = Math.min(player.clientWidth / player.videoWidth, player.clientHeight / player.videoHeight);
-  const w = player.videoWidth * scale, h = player.videoHeight * scale;
+  const still = $('still');
+  const width = still.hidden ? player.videoWidth : still.naturalWidth;
+  const height = still.hidden ? player.videoHeight : still.naturalHeight;
+  const scale = Math.min(player.clientWidth / width, player.clientHeight / height);
+  const w = width * scale, h = height * scale;
   return {w, h, left: (player.clientWidth - w) / 2, top: (player.clientHeight - h) / 2};
 }
 
@@ -96,14 +139,21 @@ function paint(ms) {
 function paintPins(player, overlay, ms, previous) {
   const active = [];
   current.marks.forEach((m, i) => {
-    if (ms + 1 >= m.ms && ms < m.ms + 1800 + (m.strokes?.at(-1).at(-1)[2] || 0)) active.push(i);
+    if (selectedMark && selectedMark !== m) return;
+    if (ms + 1 >= m.ms && ms < (m.until_ms ?? Infinity) &&
+        ms < m.ms + 1800 + (m.strokes?.at(-1).at(-1)[2] || 0)) active.push(i);
   });
   const {w, h, left, top} = picture(player);
-  const key = [w, h, left, top, ...active].join('/');
+  const key = [w, h, left, top, devicePixelRatio, ...active].join('/');
+  for (const canvas of overlay.querySelectorAll('.drawing')) {
+    const m = current.marks[canvas.dataset.index];
+    if (m?.strokes) paintDrawing(canvas, m, ms, {w, h, left, top});
+  }
   if (previous === key) return key;
   overlay.replaceChildren();
   if (player === video) {
     Array.from($('marks').children).forEach((el, i) => el.classList.toggle('active', active.includes(i)));
+    if (active.length) reveal($('marks').children[active.at(-1)]);
   }
   for (const i of active) {
     const m = current.marks[i];
@@ -111,10 +161,11 @@ function paintPins(player, overlay, ms, previous) {
     if (m.strokes) {
       const canvas = document.createElement('canvas');
       canvas.className = 'drawing';
+      canvas.dataset.index = i;
       canvas.width = player.clientWidth * devicePixelRatio;
       canvas.height = player.clientHeight * devicePixelRatio;
       overlay.append(canvas);
-      drawStrokes(canvas, m.strokes, {w, h, left, top});
+      paintDrawing(canvas, m, ms, {w, h, left, top});
       continue;
     }
     const pin = document.createElement('div');
@@ -129,11 +180,22 @@ function paintPins(player, overlay, ms, previous) {
   return key;
 }
 
+function paintDrawing(canvas, mark, ms, box) {
+  const duration = mark.strokes.at(-1).at(-1)[2];
+  const elapsed = video.paused ? duration : Math.min(duration, Math.round(ms - mark.ms));
+  if (canvas.dataset.elapsed === String(elapsed)) return;
+  canvas.dataset.elapsed = elapsed;
+  drawStrokes(canvas, mark.strokes, box, elapsed);
+}
+
 function tick() {
   if (capture?.recorder?.state === 'recording') {
     $('clock').textContent = time(performance.now() - capture.start);
     capture.analyser.getFloatTimeDomainData(capture.samples);
-    $('meter').value = Math.max(...capture.samples) * 3;
+    const level = Math.max(Math.max(...capture.samples), -Math.min(...capture.samples)) * 3;
+    $('meter').value = level;
+    if (level >= .005) capture.lastSound = performance.now();
+    $('quiet').hidden = performance.now() - (capture.lastSound || capture.start) < 8000;
   } else if (current?.ready && !video.hidden) {
     paint(video.currentTime * 1000);
   }
@@ -165,7 +227,7 @@ function showTake(take, live = false) {
 function reset(take) {
   endInk();
   resetReview();
-  saved = null;
+  saved = selectedMark = null;
   video.pause();
   video.srcObject = null;
   video.removeAttribute('src');
@@ -180,6 +242,8 @@ function reset(take) {
   $('copyPath').textContent = 'Copy path';
   $('model').hidden = $('export').hidden = $('openExport').hidden = $('files').hidden = $('unfinished').hidden = true;
   $('recover').hidden = $('transcript').hidden = true;
+  $('agent').hidden = $('handoff').hidden = true;
+  $('search').value = '';
 }
 
 function title(t) {
@@ -262,7 +326,7 @@ async function libraryView(id) {
     fitWindow(true);
     $('status').textContent = 'Replay';
     video.muted = false;
-    video.controls = true;
+    video.controls = false;
     video.src = base + take.id + '/' + take.video;
     video.hidden = false;
     const models = await api('engines');
@@ -285,6 +349,7 @@ async function loadSpeech(opening = false) {
   current.transcribed = Boolean(speech);
   library.selectedOptions[0].text = library.title = title(current);
   $('model').hidden = false;
+  $('agent').hidden = Boolean(unreadable);
   $('openExport').hidden = !latest;
   $('exportLabel').textContent = latest && latest !== 'export' ? 'Open latest · ' + latest : 'Open export folder';
   $('transcribe').textContent = speech || unreadable ? 'Retranscribe' : 'Transcribe';
@@ -299,12 +364,48 @@ async function loadSpeech(opening = false) {
     const fallback = requested && engine && requested !== engine;
     $('saved').textContent = (fallback ? engineName[requested] + ' failed. Fallback saved' : 'Saved') +
       (engineName[engine] ? ' · ' + engineName[engine] : ' · model unknown');
-    for (const s of segments) row($('speech'), s.start_ms, s.text);
+    speechRows(segments);
     if (!segments.length) $('speech').textContent = 'No speech detected.';
+    $('search').hidden = !segments.length;
+    filterSpeech();
+    highlightSpeech(video.currentTime * 1000, true);
     $('copyText').hidden = !segments.length;
     $('copyText').textContent = 'Copy text';
   }
   reviewHint();
+}
+
+function filterSpeech() {
+  const words = $('search').value.toLocaleLowerCase().trim().split(/\s+/).filter(Boolean);
+  let matches = 0;
+  for (const [i, button] of Array.from($('speech').children).entries()) {
+    const text = saved.speech.segments[i].text.toLocaleLowerCase();
+    button.hidden = !words.every(word => text.includes(word));
+    if (!button.hidden) matches++;
+  }
+  $('matches').hidden = !words.length;
+  $('matches').textContent = matches + (matches === 1 ? ' match' : ' matches');
+}
+$('search').oninput = filterSpeech;
+$('search').onkeydown = event => {
+  if (event.key === 'Enter') $('speech').querySelector('button:not([hidden])')?.click();
+};
+
+let highlighted;
+function highlightSpeech(ms, force = false) {
+  const segments = saved?.speech?.segments;
+  if (!segments?.length) return;
+  const i = indexAt(segments, ms, segment => segment.start_ms);
+  // A click can slightly precede the recognized phrase. On a mark jump,
+  // highlight the same phrase that the exported screenshot links to.
+  const linked = selectedMark && $('marks').children[current.marks.indexOf(selectedMark)]?.dataset.segment;
+  const next = linked != null ? Number(linked) : i >= 0 && ms < segments[i].end_ms ? i : -1;
+  if (highlighted === next && !force) return;
+  const buttons = $('speech').children;
+  buttons[highlighted]?.classList.remove('active');
+  buttons[next]?.classList.add('active');
+  reveal(buttons[next]);
+  highlighted = next;
 }
 
 $('viewText').onclick = () => {
@@ -359,15 +460,17 @@ for (const [id, action] of [['folder', 'folder'], ['original', 'original'], ['op
   };
 }
 
-$('copyPath').onclick = async () => {
-  const take = current;
-  try {
-    await navigator.clipboard.writeText($('location').textContent);
-    if (current === take) $('copyPath').textContent = 'Copied';
-  } catch {
-    error('Could not copy automatically. Select the location to copy it manually.');
-  }
-};
+for (const [button, source] of [['copyPath', 'location'], ['copyHelper', 'helperPath'], ['copyRestart', 'restartCommand']]) {
+  $(button).onclick = async () => {
+    const take = current;
+    try {
+      await navigator.clipboard.writeText($(source).textContent);
+      if (current === take) $(button).textContent = 'Copied';
+    } catch {
+      error('Could not copy automatically. Select the location to copy it manually.');
+    }
+  };
+}
 
 $('remove').onclick = () => {
   video.pause();
@@ -456,6 +559,7 @@ async function processMedia(action) {
     current = await api(current.id + '/' + action, JSON.stringify({
       engine: $('engine').value, revision: saved.revision
     }));
+    selectedMark = null;
     listMarks();
     lastPins = undefined;
     refresh();

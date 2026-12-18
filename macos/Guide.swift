@@ -108,16 +108,21 @@ final class GuideView: NSView {
         if let guide = guide, guide.accepts(self) { guide.closeGuide("Cancelled") }
     }
 
+    private func eventTime(_ event: NSEvent) -> Double {
+        let age = ProcessInfo.processInfo.systemUptime - event.timestamp
+        return (Date().timeIntervalSince1970 - ((0...1.5).contains(age) ? age : 0)) * 1000
+    }
+
     override func mouseDown(with event: NSEvent) {
-        guide?.begin(self, at: convert(event.locationInWindow, from: nil), count: event.clickCount)
+        guide?.begin(self, at: convert(event.locationInWindow, from: nil), time: eventTime(event))
     }
 
     override func mouseDragged(with event: NSEvent) {
-        guide?.move(self, to: convert(event.locationInWindow, from: nil))
+        guide?.move(self, to: convert(event.locationInWindow, from: nil), time: eventTime(event))
     }
 
     override func mouseUp(with event: NSEvent) {
-        guide?.end(self, at: convert(event.locationInWindow, from: nil))
+        guide?.end(self, at: convert(event.locationInWindow, from: nil), time: eventTime(event))
     }
 }
 
@@ -125,6 +130,8 @@ final class GuideView: NSView {
 final class Guide: NSObject {
     let bar = makePanel()
     let status = NSTextField(labelWithString: "REC")
+    let level = NSLevelIndicator()
+    private var quiet = false
     var send: (Data) -> Void = { FileHandle.standardOutput.write($0) }
     var displays: () -> [Display] = { Display.current() }
     var size = [Int]()
@@ -167,7 +174,8 @@ final class Guide: NSObject {
         let now = Date().timeIntervalSince1970
         guard now >= resumeClock else { return }
         let seconds = max(0, Int(now - started))
-        status.stringValue = String(format: "● %02d:%02d", seconds / 60, seconds % 60)
+        status.stringValue = quiet && seconds % 4 >= 2 ? "Mic quiet" :
+            String(format: "● %02d:%02d", seconds / 60, seconds % 60)
     }
 
     @objc func screensChanged(_ notification: Notification? = nil) {
@@ -178,7 +186,7 @@ final class Guide: NSObject {
            let screen = NSScreen.main { moveBar(to: screen) }
     }
 
-    func show(on screen: NSScreen) {
+    func show(on screen: NSScreen, native: Bool = false) {
         let time = NSButton(title: "Save frame", target: self, action: #selector(saveTime))
         time.toolTip = "Keep the whole picture with the narration"
         mark.toolTip = "Click or drag on the shared source"
@@ -193,7 +201,12 @@ final class Guide: NSObject {
         status.widthAnchor.constraint(equalToConstant: 104).isActive = true
         let stop = NSButton(title: "Stop & save", target: self, action: #selector(stopRecording))
         stop.bezelColor = .systemRed
-        let stack = NSStackView(views: [status, mark, time, stop])
+        level.levelIndicatorStyle = .continuousCapacity
+        level.minValue = 0
+        level.maxValue = 1
+        level.toolTip = "Microphone level"
+        level.widthAnchor.constraint(equalToConstant: 32).isActive = true
+        let stack = NSStackView(views: native ? [status, level, mark, time, stop] : [status, mark, time, stop])
         stack.edgeInsets = NSEdgeInsets(top: 7, left: 12, bottom: 7, right: 10)
         stack.wantsLayer = true
         stack.layer?.cornerRadius = 12
@@ -325,7 +338,7 @@ final class Guide: NSObject {
         return true
     }
 
-    func begin(_ view: GuideView, at point: NSPoint, count: Int) {
+    func begin(_ view: GuideView, at point: NSPoint, time at: Double) {
         guard accepts(view), press == nil, view.bounds.contains(point) else { return }
         if view.help.frame.contains(point) {
             view.moveHelp(toTop: view.help.frame.midY >= view.bounds.midY)
@@ -336,7 +349,6 @@ final class Guide: NSObject {
         delay?.invalidate()
         delay = nil
         deadline()
-        let at = Date().timeIntervalSince1970 * 1000
         if lines.isEmpty { firstPress = at }
         drawing = view
         press = Press(view: view, point: point, at: at)
@@ -349,20 +361,22 @@ final class Guide: NSObject {
         return [Double((p.x - box.minX) / box.width), Double((p.y - box.minY) / box.height), elapsed]
     }
 
-    func move(_ view: GuideView, to b: NSPoint) {
+    func move(_ view: GuideView, to b: NSPoint, time: Double) {
         guard let down = press, down.view === view, let box = view.area,
               let a = view.strokes.last?.last, lines.reduce(0, { $0 + $1.count }) < 4096 else { return }
         let p = NSPoint(x: max(box.minX, min(box.maxX, b.x)), y: max(box.minY, min(box.maxY, b.y)))
         let threshold: CGFloat = lines.last?.count == 1 ? 4 : 1
         guard max(abs(p.x - a.x), abs(p.y - a.y)) >= threshold else { return }
-        lines[lines.count - 1].append(sample(p, box: box, at: Date().timeIntervalSince1970 * 1000))
+        let next = sample(p, box: box, at: time)
+        if Int(next[2]) / 1000 > Int(lines.last!.last![2]) / 1000 { deadline() }
+        lines[lines.count - 1].append(next)
         view.strokes[view.strokes.count - 1].append(p)
         view.needsDisplay = true
     }
 
-    func end(_ view: GuideView, at point: NSPoint) {
+    func end(_ view: GuideView, at point: NSPoint, time: Double) {
         guard accepts(view), let down = press, down.view === view else { return }
-        move(view, to: point)
+        move(view, to: point, time: time)
         press = nil
         if (lines.count == 1 && lines[0].count == 1) || lines.count == 64 {
             flush()
@@ -396,6 +410,9 @@ final class Guide: NSObject {
             linked = state
             mark.isEnabled = state || rect != nil
         } else if message["sample"] != nil, let dimensions = message["size"] as? [Int] {
+            level.doubleValue = message["level"] as? Double ?? 0
+            quiet = message["quiet"] as? Bool == true
+            level.toolTip = quiet ? "Microphone quiet. Check your input." : "Microphone level"
             var next: CGRect?
             if let box = message["rect"] as? [Double], box.count == 4, box[2] > 0, box[3] > 0 {
                 next = CGRect(x: box[0], y: box[1], width: box[2], height: box[3])

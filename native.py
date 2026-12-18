@@ -175,7 +175,7 @@ class Session:
             self.begin(data)
         elif self.track:
             ms, size, point = data["ms"], data["size"], data["cursor"]
-            self.track.append(ms, size, point)
+            self.track.append(ms, size, point, data.get("content"))
             level = data.get("level", 0)
             if level >= .005:
                 self.last_sound = ms
@@ -206,7 +206,7 @@ class Session:
             return "?"
         now = time.time() * 1000
         ms = round(at - self.started)
-        if ms < 0 or not -50 <= now - at <= (123000 if "strokes" in event else 2000):
+        if ms < 0 or not -50 <= now - at <= (123000 if "size" in event else 2000):
             return "?"
         if event == {"hover": True}:
             mark = self.track.hover(ms)
@@ -221,7 +221,7 @@ class Session:
             original = self.track.at(ms)
             if "x" in mark and (not original or size != original[1]):
                 return "?"
-            mark = annotations.transform(mark, size, self.track.frame)
+            mark = annotations.transform(mark, size, self.track.frame, original[3] if original else None)
         self.save(mark)
         self.send({"mark": mark})
         return "p" if "x" in mark else "t"

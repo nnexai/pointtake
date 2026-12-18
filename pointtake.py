@@ -29,7 +29,9 @@ PROCESSING = threading.Lock()
 # The process owns server.lock for its lifetime. A restart releases orphaned takes.
 ACTIVE = {}
 DESKTOP = {}
-DESKTOP_LOCK = threading.Lock()
+# One recorder owns the library's shortcut socket. Never let a click or stop
+# from a second window be delivered to a different recording.
+CAPTURE_LOCK = threading.Lock()
 ID = r"[a-f0-9]{32}"
 
 
@@ -302,7 +304,7 @@ class Handler(BaseHTTPRequestHandler):
         self.reply(result)
 
     def record_desktop(self, surface):
-        if not native.command() or not DESKTOP_LOCK.acquire(blocking=False):
+        if not native.command() or not CAPTURE_LOCK.acquire(blocking=False):
             return self.reply({}, 409)
         folder = ROOT / uuid.uuid4().hex
 
@@ -356,7 +358,32 @@ class Handler(BaseHTTPRequestHandler):
         finally:
             DESKTOP.pop(folder, None)
             ACTIVE.pop(folder, None)
-            DESKTOP_LOCK.release()
+            CAPTURE_LOCK.release()
+
+    def new_tab_or_share(self, body):
+        # Older clients finish with an empty body.
+        info = {"created": int(time.time() * 1000), "marks": []}
+        if body not in (b"", b"record"):
+            if body not in (b"browser", b"window", b"monitor"):
+                raise ValueError
+            info["surface"] = body.decode()
+        if not CAPTURE_LOCK.acquire(blocking=False):
+            return self.reply({}, 409)
+        try:
+            if ACTIVE:
+                return self.reply({}, 409)
+            folder = ROOT / uuid.uuid4().hex
+            folder.mkdir(mode=0o700)
+            owner = secrets.token_urlsafe(24) if body else ""
+            save(folder, info)
+            ACTIVE[folder] = owner
+            try:
+                self.reply(dict(describe(folder), owner=owner))
+            except OSError:
+                ACTIVE.pop(folder, None)
+                raise
+        finally:
+            CAPTURE_LOCK.release()
 
     def handle_request(self):
         post = self.command == "POST"
@@ -369,6 +396,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply({}, 403)
         path = self.path[len(self.server.prefix):]
         if not post:
+            if path == "recording":
+                return self.reply(bool(ACTIVE) or CAPTURE_LOCK.locked())
             if path == "desktop":
                 status = native.status()
                 return self.reply({"status": status, "help": native.HELP.get(status),
@@ -456,21 +485,7 @@ class Handler(BaseHTTPRequestHandler):
                     session.frames.append(time.time() * 1000)
                 return self.reply({})
             if path == "new":
-                if DESKTOP_LOCK.locked():
-                    return self.reply({}, 409)
-                info = {"created": int(time.time() * 1000), "marks": []}
-                # Keep only the surface kind. Never store a tab URL or window title.
-                if body not in (b"", b"record"):
-                    if body not in (b"browser", b"window", b"monitor"):
-                        raise ValueError
-                    info["surface"] = body.decode()
-                folder = ROOT / uuid.uuid4().hex
-                folder.mkdir(mode=0o700)
-                # Older clients finish with an empty body.
-                owner = secrets.token_urlsafe(24) if body else ""
-                save(folder, info)
-                ACTIVE[folder] = owner
-                return self.reply(dict(describe(folder), owner=owner))
+                return self.new_tab_or_share(body)
             match = re.fullmatch(f"({ID})/aside", path)
             if match:
                 owner, _, marker = body.decode().partition("/")
@@ -604,7 +619,7 @@ def serve(options=None):
                     server.shutdown()
                     thread.join()
                     # A dropped client must not interrupt the final remux.
-                    with DESKTOP_LOCK:
+                    with CAPTURE_LOCK:
                         pass
             launch(url)
             try:

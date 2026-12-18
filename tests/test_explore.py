@@ -78,6 +78,27 @@ class ExplorationTests(unittest.TestCase):
                          dict(at_start=[.1, .2], changes=[[2500]]))
         self.assertEqual(self.query("pointer", "d", "--from", "2.5")["at_start"], None)
 
+    def test_find_goes_to_an_explicit_mark_or_the_middle_of_unmarked_speech(self):
+        drawing = self.query("context", "d", "--find", "SIZE Fix")
+        self.assertEqual(drawing["at_ms"], 6200)
+        self.assertEqual(drawing["matches"][0]["marks"], [3])
+        # Two marks near this phrase. Don't invent a preferred one.
+        self.assertEqual(self.query("context", "d", "--find", "menu")["at_ms"], 550)
+        pointtake.save(self.take, dict(self.info, marks=[]))
+        clean = self.query("context", "d", "--find", "fix", "--clean")
+        self.assertEqual(clean["at_ms"], 6400)
+        self.assertEqual(clean["marks"], [])
+        self.assertIsNone(media.screenshot.call_args.args[3])
+
+    def test_search_disambiguates_without_extracting_unrequested_files(self):
+        result = self.query("context", "d", "--find", "THE")
+        self.assertEqual([x["at_ms"] for x in result["matches"]], [550, 6200])
+        self.assertIn(" --at 00:06.200", result["matches"][1]["inspect"])
+        self.assertEqual(self.query("context", "d", "--find", "missing")["matches"], [])
+        with self.assertRaises(ValueError):
+            self.query("context", "d", "--find", " ")
+        self.assertFalse(list(self.take.glob("extract-*")))
+
     def test_context_discloses_frame_times_and_clean_layer(self):
         result = self.query("context", "d", "--at", "6.300")
         self.assertEqual([x["frame_ms"] for x in result["frames"]], [2400, 6200, 7700])
@@ -162,10 +183,10 @@ class ExplorationTests(unittest.TestCase):
         self.assertEqual([m.get("press_ms") for m in marks], [None, 2130, 1940, None])
         self.assertEqual(annotations.normalized(marks), marks)
         self.assertFalse(annotations.valid(marks[1]))  # Not accepted as user-supplied input.
-        self.assertTrue(explore.active(marks[0], 1999))
-        self.assertFalse(explore.active(marks[0], 2000))
-        self.assertFalse(explore.active(marks[1], 2000))
-        self.assertTrue(explore.active(marks[2], 2000))
+        self.assertTrue(annotations.active(marks[0], 1999))
+        self.assertFalse(annotations.active(marks[0], 2000))
+        self.assertFalse(annotations.active(marks[1], 2000))
+        self.assertTrue(annotations.active(marks[2], 2000))
         rows = [dict(start_ms=t, end_ms=t+100, marks=[]) for t in (1940, 2130)]
         media.link_marks(rows, marks[1:3])
         self.assertEqual([r["marks"] for r in rows], [[2], [1]])

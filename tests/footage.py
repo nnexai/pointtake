@@ -18,8 +18,9 @@ def ffmpeg(*args):
     return run("ffmpeg", "-nostdin", "-v", "error", *args)
 
 
-def rgb(path):
-    frame = ffmpeg("-i", path, "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgb24", "-")
+def rgb(path, at=0):
+    seek = ["-ss", str(at)] if at else []
+    frame = ffmpeg(*seek, "-i", path, "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgb24", "-")
     assert len(frame) == 320 * 180 * 3
 
     def pixel(x, y):
@@ -71,6 +72,8 @@ def check(home, mp4):
         assert sheet.is_file() and sheet.name in Path(report["walkthrough"]).read_text()
         assert len(timeline["contact_sheet"]["items"]) == 3
     assert query("transcript", "latest", "--find", "flashed")["segments"] == speech["segments"]
+    unmarked = query("context", "latest", "--find", "DIALOG")
+    assert unmarked["at_ms"] == 3100 and unmarked["matches"][0]["text"] == "That dialog flashed by."
     refs = query("context", "latest", "--at", "1.40")
     before, during, after = refs["frames"]
     assert before["ms"] == 0 and during["ms"] == 1400 and after["ms"] == 2900
@@ -97,7 +100,18 @@ def check(home, mp4):
     assert rgb(movie)(160, 90)[0] > 210
     offset = abs(audio_start(movie) - (audio_start(folder / name) - 1400))
     assert offset < 30, offset
-    print(name, "unmarked dialog, pointer, drawing, clip and speech passed. Clip audio offset", offset, "ms")
+    ink = query("clip", "latest", "--from", "1.4", "--to", "3.5", "--annotated")
+    rendered = Path(ink["directory"]) / ink["clip"]
+    assert ink["annotated"] and not clip["annotated"]
+    assert rgb(rendered)(160, 90)[1] > 150  # pointer over the red dialog
+    assert rgb(rendered, 0.6)(160, 90)[1] < 60  # pointer gone
+    assert rgb(rendered, 1)(160, 45)[0] < 80  # line is still growing
+    r, g, b = rgb(rendered, 1.5)(160, 45)
+    assert r > 165 and g > 120 and b < 120, (r, g, b)
+    assert rgb(movie, 0)(160, 90)[1] < 60  # plain clip was not modified
+    ink_offset = abs(audio_start(rendered) - (audio_start(folder / name) - 1400))
+    assert ink_offset < 30, ink_offset
+    print(name, "unmarked dialog, pointer, drawing, speech and clips passed. Audio offsets", offset, ink_offset, "ms")
 
 
 if __name__ == "__main__":

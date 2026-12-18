@@ -196,6 +196,12 @@ def check(root, page):
         start_key()
         expect(shortcut.locator("#status")).to_have_text("Recording · Mic")
         assert shortcut.evaluate("current.surface") == "browser"
+        # A second recorder window must not prompt again or take the first
+        # window's marks. This window was already open before recording began.
+        page.click("#record")
+        expect(page.locator("#error")).to_contain_text("Another window")
+        assert page.evaluate("streams.length === 1 && !capture")
+        assert shortcut.evaluate("capture.recorder.state === 'recording'")
         wait_for(shortcut, "performance.now() - capture.start >= 1200")
         shortcut.click("#stop")
         expect(shortcut.locator("#status")).to_have_text("Replay")

@@ -57,9 +57,17 @@ def normalized(marks):
     return result
 
 
+def stroke_duration(mark):
+    return mark["strokes"][-1][-1][2] if "strokes" in mark else 0
+
+
 def display_end(mark):
-    duration = mark["strokes"][-1][-1][2] if "strokes" in mark else 0
-    return mark["ms"] + 1800 + duration
+    return mark["ms"] + 1800 + stroke_duration(mark)
+
+
+def active(mark, ms):
+    return ("x" in mark and mark["ms"] <= ms < display_end(mark)
+            and ("until_ms" not in mark or ms < mark["until_ms"]))
 
 
 def limit_overlays(marks, resizes):
@@ -80,19 +88,39 @@ def fit(source, frame):
     return ((width - w) // 2, (height - h) // 2, w, h)
 
 
-def project(x, y, source, frame):
-    left, top, w, h = fit(source, frame)
+def recorded_rect(source, frame, content):
+    """Use ScreenCaptureKit's real destination when it matches this layout.
+
+    Frame attachments can arrive before or after a window resize. Only
+    accept the region of a scalesToFit frame if it fills one axis, fits in
+    the texture and agrees with the current source, allowing pixel rounding.
+    """
+    if isinstance(content, list) and len(content) == 5:
+        x, y, w, h, scale = content
+        width, height = frame
+        if w > 0 and h > 0 and abs(source[1] * w - source[0] * h) <= 2 * max(source):
+            for factor in (1, scale):
+                a, b, c, d = (round(value * factor) for value in (x, y, w, h))
+                if (a >= 0 and b >= 0 and c > 0 and d > 0 and a + c <= width + 1 and b + d <= height + 1
+                        and (abs(c - width) <= 1 or abs(d - height) <= 1)):
+                    return a, b, min(c, width - a), min(d, height - b)
+    return fit(source, frame)
+
+
+def project(x, y, source, frame, rect=None):
+    left, top, w, h = rect or fit(source, frame)
     return (round((left + w * x) / frame[0], 6), round((top + h * y) / frame[1], 6))
 
 
-def transform(mark, source, frame):
+def transform(mark, source, frame, rect=None):
     """Move a complete gesture from source coordinates to recording coordinates."""
     if "x" not in mark:
         return dict(mark, kind="frame")
-    x, y = project(mark["x"], mark["y"], source, frame)
+    rect = rect or fit(source, frame)
+    x, y = project(mark["x"], mark["y"], source, frame, rect)
     result = dict(mark, x=x, y=y)
     if "strokes" in mark:
-        result["strokes"] = [[[*project(u, v, source, frame), ms] for u, v, ms in path]
+        result["strokes"] = [[[*project(u, v, source, frame, rect), ms] for u, v, ms in path]
                              for path in mark["strokes"]]
     return result
 
@@ -106,17 +134,18 @@ class Track:
         self.previous = False
         self.resizes = []
 
-    def append(self, ms, size, point):
+    def append(self, ms, size, point, content=None):
         if self.recent and ms < self.recent[-1][0]:
             return
         if point and not (0 <= point[0] < size[0] and 0 <= point[1] < size[1]):
             point = None
-        if self.recent and size != self.recent[-1][1]:
+        rect = recorded_rect(size, self.frame, content)
+        if self.recent and (size != self.recent[-1][1] or rect != self.recent[-1][3]):
             self.resizes.append(ms)
-        self.recent.append((ms, size, point))
+        self.recent.append((ms, size, point, rect))
         while len(self.recent) > 1 and self.recent[1][0] < ms - 125000:
             self.recent.popleft()
-        pos = project(point[0] / size[0], point[1] / size[1], size, self.frame) if point else None
+        pos = project(point[0] / size[0], point[1] / size[1], size, self.frame, rect) if point else None
         if self.previous != pos:
             with self.path.open("a") as out:
                 out.write(json.dumps([ms, *pos] if pos else [ms], separators=(",", ":")) + "\n")
@@ -129,8 +158,8 @@ class Track:
         sample = self.at(ms)
         if not sample or not sample[2] or ms - sample[0] > 750:
             return None
-        _, size, p = sample
-        x, y = project(p[0] / size[0], p[1] / size[1], size, self.frame)
+        _, size, p, rect = sample
+        x, y = project(p[0] / size[0], p[1] / size[1], size, self.frame, rect)
         return {"ms": ms, "x": x, "y": y}
 
 
@@ -171,18 +200,22 @@ def pointer_at(track, ms):
         return track[i - 1][1:]
 
 
-def draw(pixels, width, height, marks, cursor=None):
-    """Stroke clipped, round-capped lines on RGB24 pixels. No font or GUI needed."""
+def draw(pixels, width, height, marks, cursor=None, *, playing_ms=None):
+    """Draw on a still (RGB) or a transparent playback layer (RGBA)."""
+    channels = 3 if playing_ms is None else 4
+
     def stamp(x, y, r, color):
         x, y = round(x), round(y)
+        if channels == 4:
+            color += b"\xff"
         for dy in range(-r, r + 1):
             if 0 <= y + dy < height:
                 dx = math.isqrt(r*r - dy*dy)
                 left, right = max(0, x - dx), min(width, x + dx + 1)
                 if left >= right:
                     continue
-                pos = ((y + dy) * width + left) * 3
-                pixels[pos:pos + (right - left) * 3] = color * (right - left)
+                pos = ((y + dy) * width + left) * channels
+                pixels[pos:pos + (right - left) * channels] = color * (right - left)
 
     def stroke(points, radius, color):
         px, py = points[0]
@@ -197,7 +230,8 @@ def draw(pixels, width, height, marks, cursor=None):
         if "x" not in mark:
             continue
         if "strokes" in mark:
-            lines = [[(x * width, y * height) for x, y, _ in line] for line in mark["strokes"]]
+            lines = [[(x * width, y * height) for x, y, dt in line
+                      if playing_ms is None or mark["ms"] + dt <= playing_ms] for line in mark["strokes"]]
         else:
             x, y = mark["x"] * width, mark["y"] * height
             radius = max(10, min(22, min(width, height) * .045))
@@ -206,7 +240,8 @@ def draw(pixels, width, height, marks, cursor=None):
         pen = max(2, round(min(width, height) / 370))
         for radius, color in [(pen + 2, b"\x10\x19\x1c"), (pen, b"\xff\xca\x28")]:
             for line in lines:
-                stroke(line, radius, color)
+                if line:
+                    stroke(line, radius, color)
     if cursor:
         # Match the small teal dot in replay. A pointer observation is never
         # a numbered mark and doesn't imply that the speaker clicked.

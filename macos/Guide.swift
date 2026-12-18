@@ -269,7 +269,12 @@ final class Guide: NSObject {
             event["size"] = sourceSize
             event["x"] = lines[0][0][0]
             event["y"] = lines[0][0][1]
-            if lines.count > 1 || lines[0].count > 1 { event["strokes"] = lines }
+            if lines.count > 1 || lines[0].count > 1 {
+                // The shared recording format uses integer milliseconds.
+                event["strokes"] = lines.map { line in
+                    line.map { [$0[0], $0[1], Int($0[2])] as [Any] }
+                }
+            }
         }
         pending = mark ? .mark : .time
         deadline()

@@ -78,6 +78,24 @@ class NativeTests(unittest.TestCase):
         self.assertEqual(self.marks, [dict(ms=200, x=.21875, y=0,
             strokes=[[[.21875, 0, 0], [.78125, 1, 110]]])])
 
+    def test_native_recording_uses_actual_picture_position_for_hover_and_ink(self):
+        self.begin()
+        # A Retina source fills the height but isn't centered. The equivalent
+        # metadata in pixels and in logical points must give the same result.
+        for ms, content in [(0, [48, 0, 960, 720, 1]), (500, [24, 0, 480, 360, 2])]:
+            self.session.packet(dict(ms=ms, size=[800, 600], cursor=[400, 300], content=content))
+        self.assertEqual(self.session.submit(dict(at=self.epoch + 550, hover=True)), "p")
+        # A delayed old attachment after a resize must not override the new layout.
+        self.session.packet(dict(ms=700, size=[720, 720], cursor=None, content=[48, 0, 960, 720, 1]))
+        self.assertEqual(self.session.track.resizes, [700])
+        self.assertEqual(self.session.submit(dict(at=self.epoch + 250, size=[800, 600], x=.5, y=.5,
+                                                  strokes=[[[.5, .5, 0], [1, 1, 110]]])), "p")
+        self.assertEqual(self.marks[0]["x"], .4125)
+        self.assertEqual(self.marks[1]["strokes"], [[[.4125, .5, 0], [.7875, 1, 110]]])
+        self.assertEqual(annotations.read_track(self.take), [[0, .4125, .5], [700]])
+        self.assertEqual(annotations.recorded_rect([720, 720], [1280, 720], [48, 0, 960, 720, 1]),
+                         (280, 0, 720, 720))
+
     def test_quiet_mic_and_panel_no_pixels(self):
         self.begin()
         self.session.panel = Mock()

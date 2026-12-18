@@ -67,6 +67,9 @@ class LauncherTests(unittest.TestCase):
 
 class LocalServerTests(unittest.TestCase):
     def setUp(self):
+        active = patch.dict(app.ACTIVE, clear=True)
+        active.start()
+        self.addCleanup(active.stop)
         temp = TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
@@ -167,10 +170,11 @@ class LocalServerTests(unittest.TestCase):
         self.assertEqual([p.name for p in (self.root / take["id"]).iterdir()], ["info.json"])
 
     def test_tab_pointer_changes_require_an_active_tab_and_valid_samples(self):
-        take = json.loads(self.request("/test/new", b"browser"))
-        path = "/test/" + take["id"] + "/"
         other = json.loads(self.request("/test/new", b"window"))
         self.request("/test/" + other["id"] + "/cursor", "[[10,0,1]]", 409)
+        self.request("/test/" + other["id"] + "/release", other["owner"])
+        take = json.loads(self.request("/test/new", b"browser"))
+        path = "/test/" + take["id"] + "/"
         for invalid in ("[]", "[[-1]]", "[[true]]", "[[0,0]]", "[[0,2,1]]", "null"):
             self.request(path + "cursor", invalid, 400)
         self.request(path + "link", "true")
@@ -179,6 +183,19 @@ class LocalServerTests(unittest.TestCase):
         self.assertNotIn(take["id"], app.pointer.linked)
         self.request(path + "cursor", "[[40]]", 409)
         self.assertEqual(json.loads(self.request(path + "pointer")), [[10, 0, 1], [30]])
+
+    def test_only_one_take_can_own_live_shortcuts(self):
+        self.assertFalse(json.loads(self.request("/test/recording")))
+        with app.CAPTURE_LOCK:
+            self.request("/test/new", b"browser", 409)
+        take = json.loads(self.request("/test/new", b"browser"))
+        self.assertTrue(json.loads(self.request("/test/recording")))
+        self.request("/test/new", b"window", 409)
+        self.request("/test/" + take["id"] + "/release", "wrong", 409)
+        self.request("/test/new", b"monitor", 409)
+        self.assertEqual(len(json.loads(self.request("/test/takes"))), 1)
+        self.request("/test/" + take["id"] + "/release", take["owner"])
+        self.assertFalse(json.loads(self.request("/test/recording")))
 
     def test_annotate_any_frame_rejects_stale_edits_and_preserves_old_exports(self):
         folder, path = self.replay([{"ms": 100, "kind": "frame"}])

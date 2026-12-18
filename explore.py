@@ -46,11 +46,14 @@ def options():
             task.add_argument("--to", type=parse_time, required=required, dest="end")
         if command == "frames":
             task.add_argument("--fps", type=int, default=1, choices=range(1, 16))
+        if command == "clip":
+            task.add_argument("--annotated", action="store_true", help="render the pointer, points and strokes in the video")
         if command in ("frame", "context"):
             where = task.add_mutually_exclusive_group(required=command == "frame")
             where.add_argument("--at", type=parse_time, help="time in seconds or MM:SS.mmm")
             if command == "context":
                 where.add_argument("--mark", type=int, help="inspect a numbered point, frame or drawing")
+                where.add_argument("--find", help="inspect the moment of a spoken phrase")
         if command == "transcript":
             task.add_argument("--find", help="filter by words in the speech")
         if command in ("frame", "frames", "context"):
@@ -58,9 +61,19 @@ def options():
     return parser
 
 
-def active(mark, ms):
-    return ("x" in mark and mark["ms"] <= ms < annotations.display_end(mark)
-            and ("until_ms" not in mark or ms < mark["until_ms"]))
+def matching(rows, query):
+    words = query.casefold().split()
+    if not words:
+        raise ValueError("Provide words to search for.")
+    return [r for r in rows if all(w in r["text"].casefold() for w in words)]
+
+
+def speech_moments(rows, marks, length):
+    """Prefer a unique, explicit reference in a phrase. Otherwise show its middle."""
+    for row in rows:
+        ids = row["marks"]
+        moment = marks[ids[0] - 1]["ms"] if len(ids) == 1 else (row["start_ms"] + row["end_ms"]) // 2
+        yield dict(row, at_ms=min(length, moment))
 
 
 def choose(takes, key):
@@ -83,9 +96,10 @@ def extract(video, opts, marks, track, *, nearby=None):
         result = {"take": folder.name}
         if opts.command == "clip":
             name = "clip.webm"
-            projected = media.clip(video, dest / name, opts.start, opts.end, marks)
+            projected = media.clip(video, dest / name, opts.start, opts.end, marks,
+                                   track=track if opts.annotated else None)
             result.update(clip=name, start_ms=opts.start, end_ms=opts.end,
-                          marks=projected)
+                          marks=projected, annotated=opts.annotated)
         else:
             times = media.frame_times(video)
             frames = result["frames"] = []
@@ -101,7 +115,7 @@ def extract(video, opts, marks, track, *, nearby=None):
                 requests = [opts.start + i * 1000 // opts.fps for i in range(count)]
             for ms in requests:
                 pts = media.select_frame(times, ms)
-                ink = [m for m in marks if active(m, ms)]
+                ink = [m for m in marks if annotations.active(m, ms)]
                 name = f"frame-{ms:09}.jpg"
                 cursor = annotations.pointer_at(track, ms)
                 media.screenshot(video, dest / name, pts, None if opts.clean else ink,
@@ -163,7 +177,7 @@ def report(folder, marks, length):
                   walkthrough=str(latest / "walkthrough.md"), timeline=str(latest / "timeline.json"),
                   segments=len(data["segments"]), marks=len(data["marks"]), scenes=len(data.get("scenes", [])),
                   engine=data.get("engine"), inspect=f"pointtake context {folder.name} --at MM:SS.mmm",
-                  search=f'pointtake transcript {folder.name} --find "words"')
+                  search=f'pointtake context {folder.name} --find "words"')
     if data.get("contact_sheet"):
         result["contact_sheet"] = str(latest / "contact.jpg")
     return result
@@ -183,12 +197,12 @@ def inspect(folder, take, opts):
                     surface=take.get("surface"), marks=len(marks), pointer=(folder / "pointer.jsonl").is_file(),
                     transcript=bool(media.saved(folder)["speech"]),
                     export=str(folder / media.export_name(version)) if version else None)
-    if opts.command == "context" and opts.at is None:
+    if opts.command == "context" and opts.at is None and opts.find is None:
         if opts.clean:
-            raise ValueError("Use --clean with --at to extract nearby frames without ink.")
+            raise ValueError("Use --clean with --at, --mark or --find to get nearby frames without ink.")
         return report(folder, marks, length)
     if opts.command in ("frame", "context"):
-        if opts.at > length:
+        if opts.at is not None and opts.at > length:
             raise ValueError(f"Time outside recording ({media.timestamp(length)})")
     else:
         if opts.end is None:
@@ -204,15 +218,26 @@ def inspect(folder, take, opts):
         speech = state["speech"] or media.recognize(folder, media.engines()["default"])
         rows = speech["segments"]
         media.link_marks(rows, [dict(m) for m in marks])
+        hits = matching(rows, opts.find) if opts.find is not None else rows
         if opts.command == "transcript":
-            words = (opts.find or "").casefold().split()
-            return dict(speech, segments=[r for r in rows if r["start_ms"] < opts.end
-                        and opts.start < r["end_ms"] and all(w in r["text"].casefold() for w in words)])
+            return dict(speech, segments=[r for r in hits if r["start_ms"] < opts.end
+                        and opts.start < r["end_ms"]])
+        if opts.find is not None:
+            matches = list(speech_moments(hits, marks, length))
+            if len(matches) != 1:
+                # Ambiguous searches should be cheap and never silently choose
+                # the wrong occurrence or create hundreds of unwanted files.
+                for match in matches:
+                    match["inspect"] = f"pointtake context {folder.name} --at {media.timestamp(match['at_ms'])}"
+                return dict(take=folder.name, matches=matches)
+            opts.at = matches[0]["at_ms"]
         start, opts.end = max(0, opts.at - 4000), min(length, opts.at + 4000)
         nearby = dict(at_ms=opts.at, from_ms=start, to_ms=opts.end, engine=speech["engine"],
                       segments=[r for r in rows if r["start_ms"] <= opts.end and start <= r["end_ms"]],
                       marks=[dict(m, id=i) for i, m in enumerate(marks, 1)
-                             if start <= m["ms"] <= opts.end or active(m, start)])
+                             if start <= m["ms"] <= opts.end or annotations.active(m, start)])
+        if opts.find is not None:
+            nearby["matches"] = matches
         for i, mark in enumerate(marks, 1):
             mark["id"] = i
         return extract(video, opts, marks, annotations.read_track(folder), nearby=nearby)

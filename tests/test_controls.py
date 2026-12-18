@@ -209,6 +209,57 @@ class ControlTests(unittest.TestCase):
         self.assertNotIn("strokes", event)
         self.send.assert_called_once()
 
+    def test_hover_before_arming_anchors_a_drawing_even_if_pointer_leaves(self):
+        for resize in (False, True):
+            with self.subTest(resize=resize):
+                self.session.sample(FRAME, [15, 20])  # Old hover can't be reused.
+                self.session.arm(None)
+                self.right.enter(None, 400, 290)
+                self.assertFalse(self.right.calibrating)
+                self.session.sample(FRAME, None)
+                self.assertTrue(self.right.calibrating)
+                self.session.sample(FRAME, [240, 156])
+                self.right.enter(None, 400, 290)
+                self.assertFalse(self.right.preparing)
+                self.assertEqual(self.right.rect, (160, 134, 960, 624))
+                self.send.assert_not_called()
+                shield = self.right.surface.get_surface().set_input_region
+                shield.reset_mock()
+                self.click(self.right, 640, 446, 80, 60)
+                self.click(self.right, 720, 506, -20, -35)
+                self.right.motion(None, 1200, 750)
+                shield.assert_not_called()
+                self.send.assert_not_called()
+                if resize:
+                    self.session.sample([800, 700], None)
+                else:
+                    self.right.finish()
+                event = json.loads(self.send.call_args.args[0])
+                self.assertEqual(event["size"], FRAME)
+                self.assertEqual((event["x"], event["y"]), (.5, .5))
+                self.assertEqual(len(event["strokes"]), 2)
+                self.session.confirm("right", "p")
+                self.session.close()
+                self.send.reset_mock()
+
+    def test_unstable_hover_keeps_input_shield_across_all_strokes(self):
+        self.session.sample(FRAME, [15, 20])
+        self.session.arm(None)
+        self.right.enter(None, 400, 290)
+        self.session.sample(FRAME, None)
+        self.session.sample(FRAME, [240, 156])
+        self.right.enter(None, 430, 290)
+        self.assertIsNone(self.right.rect)
+        shield = self.right.surface.get_surface().set_input_region
+        shield.reset_mock()
+        self.click(self.right, 400, 290, 40, 60)
+        self.click(self.right, 440, 350, -10, -5)
+        shield.assert_not_called()
+        self.calibrate(self.right, 430, 345, [270, 211])
+        mark = json.loads(self.send.call_args.args[0])
+        self.assertEqual((mark["x"], mark["y"]), (.25, .25))
+        self.assertEqual(len(mark["strokes"]), 2)
+
     def test_verified_positions_need_no_preview_even_if_tiled_or_unfocused(self):
         self.session.source = [1, 8]
         window = self.ipc["Windows"][1]

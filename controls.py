@@ -122,18 +122,22 @@ class Controls:
         self.armed = False
         self.pending = self.feedback = self.timer = None
         self.size = frame
+        self.over_source = False
         self.flushing = False
 
     def sample(self, size, cursor, ms=None):
         if self.size != size and self.armed:
             self.changed()
         self.size = size
-        if cursor and self.armed:
+        self.over_source = cursor is not None
+        if self.armed:
             for panel in self.panels:
                 # Ignore a sample already in the pipe before input passed
                 # through to the source, including the hover before arming.
-                if panel.calibrating and (ms is None or ms >= panel.measure_from):
+                if cursor and panel.calibrating and (ms is None or ms >= panel.measure_from):
                     panel.measure(cursor)
+                elif not cursor and panel.preparing and panel.location and panel.pair_at is None:
+                    panel.start_probe()
 
     def notify(self, text):
         for panel in self.panels:
@@ -168,7 +172,10 @@ class Controls:
     def changed(self, *_):
         if self.armed and not self.pending and not self.feedback:
             for panel in self.panels:
-                if panel.rect and panel.lines:
+                if panel.rect and (panel.lines or panel.line):
+                    if panel.line:
+                        panel.lines.append(panel.line)
+                        panel.line = None
                     panel.clear_delay()
                     panel.commit()
         self.close("Size changed")
@@ -373,6 +380,7 @@ class Panel:
     def dismiss(self):
         if self.surface:
             self.clear_delay()
+            self.stop_probe()
             surface, self.surface = self.surface, None
             surface.destroy()
             self.win.get_child().set_opacity(1)
@@ -380,19 +388,23 @@ class Panel:
     def show(self, target):
         self.target = target
         self.rect = target.bounds if target else None
+        # A keyboard shortcut often arrives while the pointer is already
+        # inside the window. Get a fresh pair *before* showing the crosshair.
+        # A cursor that was in flight at activation is not a measurement.
+        self.preparing = bool(target and not self.rect and self.controls.over_source)
         self.guide_top = self.bottom
-        self.error = self.flash = self.delay = None
+        self.error = self.flash = self.delay = self.probe = None
         self.calibrating = self.finishing = self.clicked = False
         self.lines = []
         self.line = None
         self.hint_cursor = None
-        self.pair_at = None
+        self.pair_at = self.location = None
         self.surface = layer(self.monitor)
         for edge in (Layer.Edge.LEFT, Layer.Edge.TOP, Layer.Edge.RIGHT, Layer.Edge.BOTTOM):
             Layer.set_anchor(self.surface, edge, True)
         self.canvas = Gtk.DrawingArea()
         self.canvas.set_draw_func(self.draw)
-        self.canvas.set_cursor_from_name("crosshair" if target else "default")
+        self.canvas.set_cursor_from_name("crosshair" if target and not self.preparing else "default")
         self.surface.set_child(self.canvas)
         motion = Gtk.EventControllerMotion()
         motion.connect("enter", self.enter)
@@ -405,6 +417,8 @@ class Panel:
         self.gesture.connect("drag-end", self.end)
         self.canvas.add_controller(self.gesture)
         self.surface.present()
+        if self.preparing:
+            self.probe = GLib.timeout_add(160, self.expire_probe)
         # Keep the bar mapped. GTK can skip a fully transparent frame and
         # leave the old buttons visible, so commit one alpha step instead.
         self.win.get_child().set_opacity(1 / 255)
@@ -419,20 +433,34 @@ class Panel:
 
     def enter(self, controller, x, y):
         self.motion(controller, x, y)
-        if not self.surface or self.rect or not self.target or not self.finishing:
+        if not self.surface or self.rect or not self.target:
             return
-        if not self.hint_cursor or any(abs(a - b) > 2 for a, b in zip(self.pair_at, (x, y))):
+        if self.preparing and self.pair_at is None:
+            # First wait for the pending hover to disappear under the layer.
+            if not self.controls.over_source:
+                self.start_probe()
+            return
+        if self.pair_at is None:
+            return
+        cursor, at = self.hint_cursor, self.pair_at
+        self.stop_probe()
+        if not cursor or any(abs(a - b) > 2 for a, b in zip(at, (x, y))):
             # The pointer moved between the two observations. Keep the
             # original gesture and pair again when the pointer comes to rest.
-            self.calibrating = False
-            self.hint_cursor = None
-            self.clear_delay()
-            self.delay = GLib.timeout_add(90, self.finish)
+            if self.finishing:
+                self.clear_delay()
+                self.delay = GLib.timeout_add(90, self.finish)
             return
-        self.rect = window_at_pointer((x, y), self.hint_cursor, self.controls.size,
-                                      self.target.extent)
+        try:
+            self.verify()
+        except (pointer.Refused, OSError, KeyError, TypeError, ValueError):
+            self.controls.close("Source moved")
+            self.controls.flushed()
+            return
+        self.rect = window_at_pointer((x, y), cursor, self.controls.size, self.target.extent)
         self.canvas.queue_draw()
-        self.commit()
+        if self.finishing:
+            self.commit()
 
     def active(self, gesture):
         return (self.surface and gesture is self.gesture and self.controls.armed
@@ -445,6 +473,8 @@ class Panel:
         self.button = gesture.get_current_button()
         self.start = (x, y)
         self.action = self.hit(x, y)
+        if self.preparing:
+            self.stop_probe()
         if self.action or self.button != 1 or not self.target:
             return
         if sum(map(len, self.lines)) >= 4096:
@@ -508,6 +538,8 @@ class Panel:
         self.line = None
         self.canvas.queue_draw()
         if (len(self.lines) > 1 or len(self.lines[0]) > 1) and len(self.lines) < 64 and sum(map(len, self.lines)) < 4096:
+            # Keep the entire input shield in place between strokes. A
+            # second stroke often starts at precisely the end of the first.
             self.delay = GLib.timeout_add(INK_DELAY, self.finish)
         elif not self.rect:
             self.clicked = True
@@ -523,22 +555,42 @@ class Panel:
         if self.rect:
             self.commit()
         else:
-            # With a scrolling tile, the compositor knows where the pointer
-            # is in the stream but hides it while our layer owns input. Once
-            # the gesture is over let the source receive one hover, then pair
-            # that sample with the layer's enter coordinates on this display.
-            self.calibrating = True
-            self.measure_from = time.time() * 1000 - self.controls.started
-            self.pair_at = self.location
-            # Only expose a few pixels at the resting pointer. Moving to a
-            # different control immediately returns input to our shield.
-            region = cairo.Region(cairo.RectangleInt(0, 0, self.canvas.get_width(), self.canvas.get_height()))
-            x, y = self.location
-            region.subtract(cairo.RectangleInt(int(x) - 1, int(y) - 1, 3, 3))
-            self.surface.get_surface().set_input_region(region)
-            self.canvas.queue_draw()
+            if self.pair_at is None:
+                self.start_probe()
             self.delay = GLib.timeout_add(1000, self.missing)
         return False
+
+    def start_probe(self):
+        # A scrolling tile has no IPC origin. Pair one source-local hover
+        # from the cast with our layer's enter event at the same location.
+        self.calibrating = True
+        self.measure_from = time.time() * 1000 - self.controls.started
+        self.pair_at = self.location
+        region = cairo.Region(cairo.RectangleInt(0, 0, self.canvas.get_width(), self.canvas.get_height()))
+        x, y = self.location
+        region.subtract(cairo.RectangleInt(int(x), int(y), 1, 1))
+        self.surface.get_surface().set_input_region(region)
+        self.canvas.queue_draw()
+
+    def expire_probe(self):
+        self.probe = None
+        if not self.finishing:
+            self.stop_probe()
+        return False
+
+    def stop_probe(self):
+        if self.probe:
+            GLib.source_remove(self.probe)
+            self.probe = None
+        if self.calibrating:
+            self.surface.get_surface().set_input_region(None)
+            self.canvas.queue_draw()
+        self.calibrating = False
+        self.pair_at = self.hint_cursor = None
+        if self.preparing:
+            self.preparing = False
+            self.canvas.set_cursor_from_name("crosshair")
+            self.canvas.queue_draw()
 
     def missing(self):
         self.delay = None
@@ -565,8 +617,6 @@ class Panel:
         try:
             # Bounds known at first press remain valid for that video frame,
             # even if the source moved while waiting for another stroke.
-            if not self.target.bounds and self.pair_at:
-                self.verify()
             position(self.rect, *self.lines[0][0][:2])
             left, top, w, h = self.rect
 
@@ -630,6 +680,8 @@ class Panel:
         saving = self.controls.pending or self.controls.feedback
         ctx.set_source_rgba(0, 0, 0, .004)
         ctx.paint()
+        if self.preparing:
+            return
         self.draw_ink(ctx)
         if saving:
             if not self.controls.feedback or not self.flash:

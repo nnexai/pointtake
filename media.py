@@ -255,9 +255,36 @@ def align_tab(video, info):
     info["marks"].sort(key=lambda m: m["ms"])
 
 
-def clip(video, path, start, end, marks):
+def playback_layers(start, end, frame, size, marks, track, times):
+    """Generate an overlay independent of the source's variable frame rate."""
+    blank = bytes(frame[0] * frame[1] * 4)
+    previous = pixels = None
+    for i in range(((end - start) * 15 + 999) // 1000):
+        ms = start + round(i * 1000 / 15)
+        point = annotations.pointer_at(track, ms)
+        # A click immediately before a resize can last less than one output
+        # frame. Show it on that same picture, never on the next layout.
+        following = start + round((i + 1) * 1000 / 15)
+        ink = [m for m in marks if annotations.active(m, ms) or (
+            "until_ms" in m and ms < m["ms"] < m["until_ms"] <= following
+            and select_frame(times, ms) == select_frame(times, m["ms"]))]
+        if not ink and not point:
+            yield blank
+            continue
+        if point:
+            point = annotations.project(*point, size(ms), frame)
+        key = (point, [(id(m), min(ms - m["ms"], annotations.stroke_duration(m))) for m in ink])
+        if key != previous:
+            pixels = bytearray(blank)
+            annotations.draw(pixels, *frame, ink, point, playing_ms=ms)
+            previous = key
+        yield pixels
+
+
+def clip(video, path, start, end, marks, *, track=None):
     """Include the picture already on screen at start, even in a long pause."""
-    first = select_frame(frame_times(video), start)
+    times = frame_times(video)
+    first = select_frame(times, start)
     seek = max(0, min(start, first - 1))
     lead, length = (start - seek) / 1000, (end - start) / 1000
     layouts = keyframes(video)
@@ -272,16 +299,36 @@ def clip(video, path, start, end, marks):
     w, h = size(first)
     w, h = max(2, w // 2 * 2), max(2, h // 2 * 2)
     picture = (f"setpts='if(lt(PTS*TB,{(first - seek + 2)/1000}),0,max(0,PTS-{lead}/TB))',"
-               f"scale={w}:{h}:force_original_aspect_ratio=decrease:force_divisible_by=2,"
-               f"pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar=1")
+               f"scale={w}:{h}:force_original_aspect_ratio=decrease:force_divisible_by=2:eval=frame,"
+               f"pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:eval=frame,setsar=1")
     audio = (f"asetpts=PTS-{lead}/TB,aresample=48000:async=1:first_pts=0,"
              f"apad=whole_dur={length},atrim=duration={length}")
-    ffmpeg("-ss", str(seek / 1000), "-i", video, "-t", str(length), "-map", "0:v:0", "-map", "0:a:0",
-           "-vf", picture, "-af", audio, "-c:v", "libvpx", "-deadline", "realtime", "-cpu-used", "4",
-           "-b:v", "1500k", "-c:a", "libopus", "-b:a", "48k", path)
+    projected = [dict(annotations.transform(m, size(m["ms"]), (w, h)), clip_ms=m["ms"] - start)
+                 for m in marks if start <= m["ms"] < end or (track is not None and annotations.active(m, start))]
+    source = ["-ss", str(seek / 1000), "-i", video]
+    output = ["-t", str(length), "-map", "0:a:0", "-af", audio, "-c:v", "libvpx", "-deadline", "realtime",
+              "-cpu-used", "4", "-b:v", "1500k", "-c:a", "libopus", "-b:a", "48k", path]
+    if track is None:
+        ffmpeg(*source, "-map", "0:v:0", "-vf", picture, *output)
+    else:
+        # A still page may supply a single frame for many seconds. Hold that
+        # picture while the pointer moves and strokes appear in real time.
+        layers = playback_layers(start, end, (w, h), size, projected, track, times)
+        blend = (f"[0:v]{picture},tpad=stop_mode=clone:stop_duration={length},"
+                 "fps=15:start_time=0:round=up[base];[base][1:v]overlay=shortest=1[view]")
+        # Reinitializing the graph on a tab resize resets both the FPS
+        # filter and the second input's clock. Evaluate geometry per frame.
+        command = ["ffmpeg", "-nostdin", "-v", "error", "-y", "-reinit_filter", "0", *source,
+                   "-f", "rawvideo", "-pix_fmt", "rgba", "-s", f"{w}x{h}", "-framerate", "15",
+                   "-i", "pipe:0", "-filter_complex", blend, "-map", "[view]", *output]
+        with subprocess.Popen(command, stdin=subprocess.PIPE, stderr=subprocess.DEVNULL) as encoder:
+            for layer in layers:
+                encoder.stdin.write(layer)
+            encoder.stdin.close()
+            if encoder.wait():
+                raise ValueError("Could not encode the annotated clip.")
     frame_times(path)  # Reject a container with no actual pictures.
-    return [dict(annotations.transform(m, size(m["ms"]), (w, h)), clip_ms=m["ms"] - start)
-            for m in marks if start <= m["ms"] < end]
+    return projected
 
 
 def frame_input(video, ms):
@@ -413,8 +460,8 @@ def write_report(dest, rows, marks, overview, engine="small", requested="small",
     lines = ["# Walkthrough", ""]
     if take:
         lines += [f"Local recording `{take}`. Inspect speech, marks and nearby frames at any time "
-                  f"with `pointtake context {take} --at MM:SS`. "
-                  f"For motion and audio use `pointtake clip {take} --from MM:SS --to MM:SS`.", ""]
+                  f"with `pointtake context {take} --at MM:SS` or `pointtake context {take} --find \"words\"`. "
+                  f"For motion and audio use `pointtake clip {take} --from MM:SS --to MM:SS --annotated`.", ""]
     if scenes:
         lines += ["## Visual timeline", ""]
     if sheet:

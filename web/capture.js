@@ -1,5 +1,7 @@
 'use strict';
 
+const alreadyRecording = 'Another window or command is recording. Stop and save there first.';
+
 function enqueue(c, action, data) {
   c.pending = c.pending.then(async () => {
     if (!c.failed) await api(c.take.id + '/' + action, data);
@@ -218,6 +220,10 @@ async function desktopRecord(c, surface) {
   let result;
   try {
     const response = await fetch(base + 'desktop/' + surface, {method: 'POST', signal: c.pointer.signal});
+    if (response.status === 409) {
+      result = {error: alreadyRecording};
+      return;
+    }
     if (response.status === 503) {
       result = await response.json();
       await checkCapture();
@@ -284,6 +290,9 @@ async function record(preferred, chromePicker = false) {
     return desktopRecord(c, preferred);
   }
   try {
+    // Avoid another consent dialog when a different window owns the
+    // shortcuts. The server also enforces exclusivity if two pickers race.
+    if (await api('recording')) throw Object.assign(new Error(), {status: 409});
     $('prepare').textContent = 'Choose what to share in Chrome…';
     const options = {
       video: {displaySurface: preferred, frameRate: {ideal: 15, max: 15}, width: {max: 1920}, height: {max: 1080}},
@@ -347,7 +356,9 @@ async function record(preferred, chromePicker = false) {
     if (c.take) await api(c.take.id + '/release', c.take.owner).catch(() => {});
     capture = null;
     await libraryView();
-    if (!c.screen && ['NotAllowedError', 'AbortError'].includes(e.name)) {
+    if (e.status === 409) {
+      error(alreadyRecording);
+    } else if (!c.screen && ['NotAllowedError', 'AbortError'].includes(e.name)) {
       $('prepare').textContent = 'Nothing shared. Choose a source when you’re ready.';
     } else {
       error(c.screen && !c.mic && !c.stopping ? 'Microphone unavailable. Allow microphone access in Chrome and try again.' :
@@ -374,7 +385,15 @@ $('float').onclick = () => floatControls(capture);
 $('aside').onclick = () => moveAside(capture);
 window.addEventListener('focus', () => { if (capture?.take) showBinding(capture); });
 window.onbeforeunload = e => { if (capture) e.preventDefault(); };
-window.addEventListener('pagehide', () => { if (capture?.native) capture.pointer.abort(); else if (capture) stop(capture); });
+window.addEventListener('pagehide', () => {
+  const c = capture;
+  if (!c) return;
+  if (c.native) return c.pointer.abort();
+  stop(c);
+  // Chrome may tear down the page before MediaRecorder can deliver onstop.
+  // Make any surviving chunks recoverable without restarting the server.
+  if (c.take) navigator.sendBeacon(base + c.take.id + '/release', c.take.owner);
+});
 function configureCapture({status, helper, help}) {
   if (helper) $('helperPath').textContent = helper;
   const ready = status === 'ready';

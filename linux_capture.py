@@ -185,8 +185,9 @@ def capture(fd, node, serial, portal):
         "appsink name=sink sync=false max-buffers=1 drop=true enable-last-sample=false")
     sink = source.get_by_name("sink")
     pixels = Pixels()
-    writer = None
+    writer = pending = None
     last = None
+    next_frame = 0
     last_cursor = None
     last_write = 0
     peak = 0
@@ -212,13 +213,16 @@ def capture(fd, node, serial, portal):
         if pipe.set_state(Gst.State.PLAYING) == Gst.StateChangeReturn.FAILURE:
             raise RuntimeError("Cannot start the microphone or screen recording.")
 
+    def observe(ms, w, h, point):
+        nonlocal last_cursor, last_write
+        cursor = [w, h, point]
+        if cursor != last_cursor or ms - last_write >= 250:
+            send(ms=ms, size=[w, h], cursor=point, level=round(peak, 3))
+            last_cursor, last_write = cursor, ms
+
     def encode():
-        nonlocal writer, last, last_cursor, last_write, start
+        nonlocal writer, pending, last, next_frame, start
         sample = sink.emit("try-pull-sample", 0)
-        if not sample and last is None:
-            if time.monotonic() - start > 10:
-                raise RuntimeError("The selected source isn't sending pictures.")
-            return
         if sample:
             caps = sample.get_caps().get_structure(0)
             w, h = caps.get_value("width"), caps.get_value("height")
@@ -229,7 +233,23 @@ def capture(fd, node, serial, portal):
             if (roi and GLib.quark_to_string(roi.roi_type) == "cursor"
                     and (roi.x or roi.y) and roi.x < w and roi.y < h):
                 point = [roi.x, roi.y]
+            pending = (w, h, point, buf)
+        now = time.monotonic()
+        if now < next_frame:
+            # Cursor metadata may change every compositor refresh. Forward it
+            # promptly, without mapping or encoding the texture at that rate.
+            # Commit a new geometry only when its picture is actually encoded.
+            if sample and last[:2] == (w, h):
+                observe(round((now - start) * 1000), w, h, point)
+            return
+        if pending:
+            w, h, point, buf = pending
             last = (w, h, point, pixels.read(buf, w, h))
+            pending = None
+        if last is None:
+            if now - start > 10:
+                raise RuntimeError("The selected source isn't sending pictures.")
+            return
         w, h, point, data = last
         if not writer:
             scale = min(1, 1920 / w, 1080 / h)
@@ -249,11 +269,10 @@ def capture(fd, node, serial, portal):
             play(writer)
             start = time.monotonic()
             send(frame=[width, height], node=node, started=round(time.time() * 1000))
-        ms = round((time.monotonic() - start) * 1000)
-        cursor = [w, h, point]
-        if cursor != last_cursor or ms - last_write >= 250:
-            send(ms=ms, size=[w, h], cursor=point, level=round(peak, 3))
-            last_cursor, last_write = cursor, ms
+        now = time.monotonic()
+        next_frame = max(next_frame + 1 / 15, now + 1 / 30) if next_frame else now + 1 / 15
+        ms = round((now - start) * 1000)
+        observe(ms, w, h, point)
         raw = Gst.Buffer.new_wrapped(data)
         raw.pts = ms * Gst.MSECOND
         raw.duration = Gst.SECOND // 15
@@ -274,11 +293,12 @@ def capture(fd, node, serial, portal):
 
     try:
         play(source)
-        timer = GLib.timeout_add(66, step)
+        timer = GLib.timeout_add(8, step)
         portal.loop.run()
         if not failure:
             GLib.source_remove(timer)
     finally:
+        pending = None
         source.set_state(Gst.State.NULL)
         pixels.close()
         if writer:

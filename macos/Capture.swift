@@ -41,6 +41,8 @@ final class Recorder: NSObject, SCContentSharingPickerObserver, SCStreamDelegate
     private var timer: Timer?
     private var epoch = 0.0, origin = 0.0
     private var previousRect: CGRect?
+    private var content: [CGFloat]?
+    private var previousContent: [CGFloat]?
     private var previousPoint: CGPoint?
     private var previousTime = -1000
     private var level = 0.0
@@ -116,6 +118,9 @@ final class Recorder: NSObject, SCContentSharingPickerObserver, SCStreamDelegate
         let movie = SCRecordingOutput(configuration: output, delegate: self)
         self.movie = movie
         do {
+            // Read only frame metadata from the same stream as the movie.
+            // No second capture, copied pixels or preview on another display.
+            try stream.addStreamOutput(self, type: .screen, sampleHandlerQueue: .main)
             try stream.addStreamOutput(self, type: .microphone, sampleHandlerQueue: .main)
             try stream.addRecordingOutput(movie)
         } catch { fail("Cannot open the microphone and recording file.") }
@@ -127,6 +132,20 @@ final class Recorder: NSObject, SCContentSharingPickerObserver, SCStreamDelegate
     }
 
     func stream(_ stream: SCStream, didOutputSampleBuffer sample: CMSampleBuffer, of type: SCStreamOutputType) {
+        if type == .screen {
+            guard window, !stopping,
+                  let frames = CMSampleBufferGetSampleAttachmentsArray(sample, createIfNecessary: false)
+                      as? [[SCStreamFrameInfo: Any]],
+                  let frame = frames.first,
+                  let status = frame[.status] as? Int, status == SCFrameStatus.complete.rawValue,
+                  let value = frame[.contentRect] as? [String: Any],
+                  let box = CGRect(dictionaryRepresentation: value as CFDictionary),
+                  box.width > 0, box.height > 0 else { return }
+            let scale = frame[.scaleFactor] as? CGFloat ?? 1
+            content = [box.minX, box.minY, box.width, box.height, scale]
+            if started && previousContent != content { self.sample() }
+            return
+        }
         guard type == .microphone, let description = sample.formatDescription,
               let format = CMAudioFormatDescriptionGetStreamBasicDescription(description)?.pointee,
               format.mFormatID == kAudioFormatLinearPCM,
@@ -164,13 +183,16 @@ final class Recorder: NSObject, SCContentSharingPickerObserver, SCStreamDelegate
         let rect = source?.bounds()
         let mouse = CGEvent(source: nil)?.location
         let point = mouse.flatMap { rect?.contains($0) == true ? $0 : nil }
-        guard rect != previousRect || point != previousPoint || ms - previousTime >= 250 else { return }
+        guard rect != previousRect || point != previousPoint || content != previousContent
+            || ms - previousTime >= 250 else { return }
         previousTime = ms
         previousPoint = point
         previousRect = rect
+        previousContent = content
         var packet: [String: Any] = ["ms": ms, "cursor": NSNull(), "level": level, "size": frame]
         level = 0
         if let box = rect, box.width > 0, box.height > 0 {
+            if let content { packet["content"] = content }
             packet["rect"] = [box.minX, box.minY, box.width, box.height]
             packet["size"] = [Int(box.width.rounded()), Int(box.height.rounded())]
             if let p = point { packet["cursor"] = [p.x - box.minX, p.y - box.minY] }

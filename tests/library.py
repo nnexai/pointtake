@@ -146,10 +146,12 @@ def check(root, page):
         page.locator("#marks button").first.click()
         wait_for(page, "video.paused && !video.seeking && video.currentTime === .25")
         page.click("#copyMoment")
-        assert page.evaluate("copiedPath") == "pointtake context " + take.name + " --at 0.250"
+        assert page.evaluate("copiedPath") == "pointtake context " + take.name + " --mark 1"
         # The decoder can seek a few ms into the frame, never across it.
         page.click("#nextFrame")
         wait_for(page, "!video.seeking && indexAt(frameTimes,video.currentTime*1000)===7")
+        page.click("#copyMoment")
+        assert page.evaluate("copiedPath") == "pointtake context " + take.name + " --at 0.285"
         page.keyboard.press(",")
         wait_for(page, "!video.seeking && indexAt(frameTimes,video.currentTime*1000)===6")
         page.keyboard.press(".")

@@ -280,14 +280,19 @@ async function copyCommand(moment) {
   const take = current;
   if (!take?.ready) return;
   const seconds = ((selectedMark?.ms ?? Math.round(video.currentTime * 1000)) / 1000).toFixed(3);
-  const command = 'pointtake context ' + take.id + (moment ? ' --at ' + seconds : '');
+  // Two gestures can share a frame. Send the exact selection the user
+  // sees, while an ordinary seek continues to mean everything at that time.
+  const number = selectedMark ? take.marks.indexOf(selectedMark) + 1 : 0;
+  const selection = number ? ' --mark ' + number : ' --at ' + seconds;
+  const command = 'pointtake context ' + take.id + (moment ? selection : '');
   const status = $('handoff');
   clearTimeout(copyTimer);
   try {
     await navigator.clipboard.writeText(command);
     if (current !== take) return;
+    const target = number ? 'mark ' + number : 'the moment at ' + time(+seconds * 1000);
     status.textContent = 'Local command copied. Paste it into your agent to inspect ' +
-      (moment ? 'the moment at ' + time(+seconds * 1000) : 'this walkthrough') + '.';
+      (moment ? target : 'this walkthrough') + '.';
     copyTimer = setTimeout(() => { status.hidden = true; }, 5000);
   } catch {
     if (current !== take) return;

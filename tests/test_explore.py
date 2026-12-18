@@ -155,6 +155,17 @@ class ExplorationTests(unittest.TestCase):
         self.assertFalse((self.take / "export").exists())
         self.assertEqual(pointtake.load(self.take), self.info)
 
+    def test_selected_mark_matches_replay_even_when_other_gestures_overlap(self):
+        pointtake.save(self.take, dict(self.info, marks=[
+            dict(ms=1000, x=.1, y=.1), dict(ms=1550, x=.5, y=.6), dict(ms=1550, kind="frame")]))
+        data = self.query("context", "d", "--mark", "2")
+        self.assertEqual(data["selected_mark"], 2)
+        self.assertEqual(data["frames"][1]["marks"], [2])
+        self.assertEqual([m["id"] for m in data["marks"]], [1, 2, 3])
+        self.assertEqual(media.screenshot.call_args_list[1].kwargs["detail"]["id"], 2)
+        self.assertEqual(self.query("context", "d", "--mark", "3")["frames"][1]["marks"], [])
+        self.assertEqual(self.query("context", "d", "--at", "1.55")["frames"][1]["marks"], [1, 2])
+
     def test_context_reuses_reports_and_never_overwrites_earlier_evidence(self):
         first = self.query("context", "d")
         self.assertEqual(first["marks"], 3)
@@ -192,6 +203,14 @@ class ExplorationTests(unittest.TestCase):
             self.assertEqual(result["marks"], 3)
             self.assertEqual(result, self.query("context", "d"))
             self.assertEqual(json.loads(path.read_text())[part], damaged)
+
+    def test_unmarked_tab_retains_layout_boundaries_for_later_drawings(self):
+        info = {"surface": "browser", "marks": []}
+        frames = [dict(pts_time=str(ms / 1000), width=w, height=h)
+                  for ms, w, h in [(0, 900, 600), (950, 900, 600), (1250, 600, 900)]]
+        with patch.object(media, "keyframes", return_value=frames):
+            media.align_tab(self.take / "take.webm", info)
+        self.assertEqual(info["resizes"], [1250])
 
     def test_thumbnail_novelty_preserves_short_unmarked_change(self):
         base, flash, settle = [bytes([v] * 90) for v in (240, 26, 142)]
@@ -233,6 +252,36 @@ class ExplorationTests(unittest.TestCase):
         self.assertIsNone(media.changed_region(drift, [(100, page)], w, h))
         self.assertIsNone(media.changed_region(bytes(len(page)), [(100, page)], w, h))
 
+    def test_brief_error_survives_a_progress_bar_and_a_blinking_cursor(self):
+        w, h = 64, 36
+        samples = {}
+        for i in range(32):
+            image = bytearray([240] * w * h * 3)
+
+            def paint(x, y, width, height):
+                for row in range(y, y + height):
+                    offset = (row * w + x) * 3
+                    image[offset:offset + 3 * width] = bytes([60, 35, 18]) * width
+
+            paint(4, 9, i, 4)
+            if i % 4 < 2:
+                paint(3, 5, 1, 2)
+            if 10 <= i < 13:
+                paint(54, 32, 8, 2)
+            samples[100 * i] = image
+        refs = [(t, samples[t]) for t in (0, 1800, 3100)]
+        at, (compared, box) = media.brief_change(samples, refs, w, h)
+        self.assertEqual(at, 1100)
+        self.assertIn(compared, [0, 1800, 3100])
+        self.assertEqual(media.crop_bounds(1920, 1080, box), (1440, 810, 480, 270))
+        # If the user already has the frame, don't spend a slot on it again.
+        self.assertIsNone(media.brief_change(samples, refs + [(at, samples[at])], w, h))
+        # The same candidate goes to replay and the agent's moment request.
+        with patch.object(media, "run", return_value=b"".join(samples.values())):
+            found = media.scene_times("sample", list(samples), 3, {t for t, _ in refs})
+        self.assertEqual(found[at], (compared, box))
+        self.assertLessEqual(len(found), 3)
+
     def test_contact_sheet_spans_both_the_marked_and_unmarked_timeline(self):
         marks = [dict(id=i, ms=50*i, frame_ms=50*i, x=0, y=0, image=f"mark-{i:03}.jpg")
                  for i in range(1, 21)]
@@ -265,6 +314,16 @@ class ExplorationTests(unittest.TestCase):
         rows = [dict(start_ms=t, end_ms=t+100, marks=[]) for t in (1940, 2130)]
         media.link_marks(rows, marks[1:3])
         self.assertEqual([r["marks"] for r in rows], [[2], [1]])
+
+    def test_a_single_resize_can_have_several_intermediate_layouts(self):
+        sizes = [(0, 900, 600), (2, 800, 600), (2.05, 700, 600), (2.10, 600, 900)]
+        frames = [dict(pts_time=str(t), width=w, height=h) for t, w, h in sizes]
+        marks = [dict(ms=t, x=.1, y=.5) for t in (2180, 1950, 2260)]
+        viewports = {"0": [900, 600], "1": [600, 900], "2": [900, 600]}
+        changes = media.align_resize(marks, viewports, frames)
+        self.assertEqual(changes, [2000, 2050, 2100])
+        self.assertEqual([m["ms"] for m in marks], [1999, 2100, 2260])
+        self.assertEqual([m.get("press_ms") for m in marks], [2180, 1950, None])
 
     def test_size_boundaries_leave_unrelated_points_untouched(self):
         track = annotations.Track(self.take / "sample", [900, 600])

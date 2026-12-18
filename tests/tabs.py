@@ -96,7 +96,23 @@ def check_layouts(pw, root):
             ui.wait_for_selector("#library:enabled")
             ui.select_option("#library", take.name)
             ui.wait_for_selector("#newTake:enabled")
-            assert len(ui.evaluate("current.resizes")) == len(sizes) - 1
+            # A resize can produce intermediate encoded sizes. Compare
+            # against every decoded picture, independently of the recorder's
+            # fast keyframe scan. Require a real layout change between targets.
+            pictures = json.loads(subprocess.check_output([
+                "ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
+                "frame=pts_time,width,height", "-of", "json", take / "take.webm"]))["frames"]
+            layouts = []
+            for frame in pictures:
+                size = (frame["width"], frame["height"])
+                if not layouts or layouts[-1][1] != size:
+                    layouts.append((round(float(frame["pts_time"]) * 1000), size))
+            boundaries = ui.evaluate("current.resizes || []")
+            targets = ui.evaluate("current.marks.map(m => m.ms)")
+            assert boundaries == [ms for ms, _ in layouts[1:]], (boundaries, layouts)
+            assert len(targets) == len(sizes)
+            assert all(any(a < ms <= b for ms in boundaries) for a, b in zip(targets, targets[1:])), (
+                targets, layouts)
             for i, (w, h) in enumerate(sizes):
                 ui.locator("#marks button").nth(i).click()
                 wait_for(ui, """!video.seeking && video.readyState >= 2 && document.querySelector('.pin') &&
@@ -110,7 +126,7 @@ def check_layouts(pw, root):
                   const x = (mark.x + mark.width / 2 - stage.x - box.left) * w / box.w
                   const y = (mark.y + mark.height / 2 - stage.y - box.top) * h / box.h
                   return Math.abs(w/h - ratio) < .005 && blue(image, x, y)
-                }""", w / h), (i, w, h)
+                }""", w / h), (i, w, h, targets, layouts)
             ui.click("#export")
             ui.wait_for_selector("#newTake:enabled", timeout=60000)
             assert ui.is_hidden("#error")

@@ -132,9 +132,15 @@ def extract(video, opts, marks, track, *, nearby=None):
             for ms in requests:
                 pts = media.select_frame(times, ms)
                 ink = [m for m in marks if annotations.active(m, ms)]
+                selected = nearby is not None and ms == opts.at
+                if selected and opts.mark is not None:
+                    # Mirror the focused replay frame. Nearby frames, the
+                    # marks list and a suggested clip retain all gestures.
+                    result["selected_mark"] = opts.mark
+                    ink = [m for m in ink if m["id"] == opts.mark]
                 name = f"frame-{ms:09}.jpg"
                 cursor = annotations.pointer_at(track, ms)
-                target = focus(ink, cursor, opts.mark) if nearby is not None and ms == opts.at else None
+                target = focus(ink, cursor, opts.mark) if selected else None
                 detail = media.screenshot(video, dest / name, pts, None if opts.clean else ink,
                                           cursor=None if opts.clean else cursor, detail=target)
                 if detail:

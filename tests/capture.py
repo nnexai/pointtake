@@ -285,6 +285,22 @@ def check(root, page):
         wait_for(shortcut, "performance.now() - capture.start >= 1200")
         shortcut.click("#stop")
         expect(shortcut.locator("#status")).to_have_text("Replay")
+        # The next trusted shortcut can come from replay. Don't leave
+        # the previous recording, stills or file locations on display.
+        shortcut.wait_for_selector("#thumbnails canvas")
+        shortcut.wait_for_selector("#newTake:enabled")
+        shortcut.click("#files summary")
+        assert shortcut.is_visible("#location")
+        first_take = shortcut.evaluate("current.id")
+        start_key()
+        expect(shortcut.locator("#status")).to_have_text("Recording · Mic")
+        assert shortcut.evaluate("current.id") != first_take
+        for stale in ("#review", "#still", "#files", "#model", "#transcript", "#agent", "#handoff"):
+            assert shortcut.is_hidden(stale), stale
+        assert not shortcut.locator("#thumbnails canvas").count()
+        wait_for(shortcut, "performance.now() - capture.start >= 1200")
+        shortcut.click("#stop")
+        expect(shortcut.locator("#status")).to_have_text("Replay")
         shortcut.close()
 
         for source, actual in [("browser", "browser"), ("window", "window"),

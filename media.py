@@ -247,11 +247,12 @@ def align_resize(marks, viewports, frames):
 
         if matches(i):
             continue
-        nearby = []
-        if i and matches(i - 1):
-            nearby.append(starts[i] - 1)
-        if i + 1 < len(starts) and matches(i + 1):
-            nearby.append(starts[i + 1])
+        # A window manager can produce several intermediate sizes during
+        # one resize. Check all layouts in the same short input interval.
+        first = max(0, bisect.bisect_right(starts, at - 250) - 1)
+        stop = bisect.bisect_right(starts, at + 250)
+        nearby = [starts[n + 1] - 1 if n < i else starts[n]
+                  for n in range(first, stop) if matches(n)]
         if nearby:
             closest = min(nearby, key=lambda t: abs(at - t))
             if 0 <= closest and abs(at - closest) <= 250:
@@ -266,16 +267,16 @@ def keyframes(video):
 
 
 def align_tab(video, info):
-    viewports = info.pop("viewports", None)
-    if viewports:
-        try:
-            frames = keyframes(video)
-            resizes = align_resize(info["marks"], viewports, frames)
-            if resizes:
-                info["resizes"] = resizes
-                annotations.limit_overlays(info["marks"], resizes)
-        except (OSError, subprocess.SubprocessError, ValueError, TypeError, KeyError, IndexError):
-            pass  # The original time remains valid if dimensions are unavailable.
+    # Keep layout boundaries even without live marks. A drawing added
+    # during replay must end when the source changes shape too.
+    viewports = info.pop("viewports", {})
+    try:
+        resizes = align_resize(info["marks"], viewports, keyframes(video))
+        if resizes:
+            info["resizes"] = resizes
+            annotations.limit_overlays(info["marks"], resizes)
+    except (OSError, subprocess.SubprocessError, ValueError, TypeError, KeyError, IndexError):
+        pass  # The original time remains valid if dimensions are unavailable.
     info["marks"].sort(key=lambda m: m["ms"])
 
 
@@ -715,17 +716,54 @@ def distinct_scenes(samples, limit, covered=()):
     return sorted(selected)
 
 
-def changed_region(image, references, width, height):
-    """Compare to the most similar requested frame. A change is never a mark."""
-    at, ref = min(references, key=lambda pair: difference(image, pair[1]))
-    pixels = {i // 3 for i, (x, y) in enumerate(zip(image, ref)) if abs(x - y) >= 38}
+def changed_pixels(image, reference):
+    return {i // 3 for i, (x, y) in enumerate(zip(image, reference)) if abs(x - y) >= 38}
+
+
+def region_box(pixels, width, height):
     if len(pixels) < 4:
         return
     columns = [i % width for i in pixels]
     x, y = min(columns) / width, (min(pixels) // width) / height
     right, bottom = (max(columns) + 1) / width, (max(pixels) // width + 1) / height
     if (right - x) * (bottom - y) <= .25:
-        return at, [(x, y), (right, bottom)]
+        return [(x, y), (right, bottom)]
+
+
+def changed_region(image, references, width, height):
+    """Compare to the most similar requested frame. A change is never a mark."""
+    at, ref = min(references, key=lambda pair: difference(image, pair[1]))
+    if box := region_box(changed_pixels(image, ref), width, height):
+        return at, box
+
+
+def brief_change(samples, references, width, height):
+    """Find a small area that appeared once and reverted as a unit.
+
+    Total image differences can favor a progress bar over a fleeting error.
+    A moving bar typically changes a pixel once, a spinner many times. Look
+    for pixels that changed twice together and returned to their old color.
+    """
+    times, images = list(samples), list(samples.values())
+    edges = [[] for _ in range(width * height)]
+    for i, image in enumerate(images[1:], 1):
+        for pixel in changed_pixels(image, images[i - 1]):
+            if len(edges[pixel]) < 3:
+                edges[pixel].append(i)
+    regions = {}
+    for pixel, changes in enumerate(edges):
+        if len(changes) != 2:
+            continue
+        begin, end = changes
+        if times[end] - times[begin] > 2500 or any(times[begin] <= t < times[end] for t, _ in references):
+            continue
+        if all(abs(images[end][j] - images[begin - 1][j]) < 24 for j in range(3 * pixel, 3 * pixel + 3)):
+            regions.setdefault((begin, end), []).append(pixel)
+    for (begin, end), pixels in sorted(regions.items(), key=lambda item: -len(item[1])):
+        if box := region_box(pixels, width, height):
+            ms = times[(begin + end - 1) // 2]
+            at, _ = min(references, key=lambda pair: difference(samples[ms], pair[1]))
+            return ms, (at, box)
 
 
 def scene_times(video, times, limit, covered=()):
@@ -744,12 +782,15 @@ def scene_times(video, times, limit, covered=()):
                      "-f", "rawvideo", "-")
         if len(images) == len(times[::step]) * size:
             samples = {ms: images[i*size:(i+1)*size] for i, ms in enumerate(times[::step])}
-            selected = distinct_scenes(samples.items(), limit, covered)
             refs = [(ms, samples[ms]) for ms in sorted(covered) if ms in samples]
             result = {}
+            # Reserve at most one slot in a short inspection for a transient.
+            if refs and (brief := brief_change(samples, refs, width, height)):
+                result[brief[0]] = brief[1]
+            selected = distinct_scenes(samples.items(), limit - len(result), set(covered) | result.keys())
             for at in selected:
                 ms = select_frame(times, at)
-                if ms not in covered:
+                if ms not in covered and ms not in result:
                     result[ms] = (changed_region(samples[ms], refs, width, height)
                                   if refs and ms in samples else None)
             return result

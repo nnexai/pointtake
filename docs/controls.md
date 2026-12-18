@@ -110,7 +110,7 @@ If the desktop bar is unavailable, choose **Float controls** when offered. Chrom
 
 Select a recording and scrub to the moment or search a transcript for a phrase. **Find changes** pauses the video and compares nearby views, up to four seconds before and after the playhead. It shows a close-up when only a small region changed. Select a thumbnail to jump to the full frame. **Show marks** returns to the list. Looking for changes creates no files or marks.
 
-Some quick transitions can be missed. Step through the original frames with **,** and **.** or slow playback to **0.5×**. **Mark or draw** in replay lets you add an observation to the paused frame. **Copy moment** works with or without a mark. It copies a [local inspection command](local-agent.md#follow-one-observation) with the recording ID and time.
+Some quick transitions can be missed. Step through the original frames with **,** and **.** or slow playback to **0.5×**. **Mark or draw** in replay lets you add an observation to the paused frame. **Copy moment** copies a [local inspection command](local-agent.md#follow-one-observation) with the recording ID and the selected mark number or playhead time.
 
 ## Updates and interrupted recordings
 

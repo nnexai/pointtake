@@ -46,9 +46,11 @@ jobs:
           done
           # Updating an existing app must also work.
           ./install.sh
-      - name: Check the local library and recorder with generated inputs
-        run: |
-          python tests/library.py
-          python tests/capture.py
-          python tests/footage.py
-          python tests/tabs.py
+      - name: Check tab identity, gestures and layout changes
+        run: python -u tests/tabs.py
+      - name: Check local media and agent commands
+        run: python -u tests/footage.py
+      - name: Check replay and the library with generated inputs
+        run: python -u tests/library.py
+      - name: Check the recorder and shortcuts with generated inputs
+        run: python -u tests/capture.py

@@ -293,11 +293,13 @@ async function desktopRecord(c, surface) {
 }
 
 async function record(preferred, chromePicker = false) {
-  if (busy || capture) return;
+  if (busy || capture || pendingInk || document.querySelector('dialog[open]')) return;
   lock(true);
   error();
   $('notice').hidden = true;
-  video.pause();
+  // The trusted macOS shortcut can start from replay. Clear the previous
+  // take, its decoder and any file paths before opening the share picker.
+  if (current) reset(null);
   const c = capture = {pending: Promise.resolve(), park: !$('parkOption').hidden && $('park').checked};
   if (!chromePicker && preferred !== 'browser' && !$('desktopOption').hidden && $('desktop').checked) {
     return desktopRecord(c, preferred);

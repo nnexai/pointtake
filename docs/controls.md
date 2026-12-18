@@ -40,7 +40,7 @@ Bind any of these commands with a shortcut tool. The installer leaves your keys 
 | `~/.local/bin/pointtake record screen --copy --notify` | Do the same for one display. |
 | `~/.local/bin/pointtake --start-recording` | On macOS, open Chrome's chooser from the focused Pointtake app window. |
 
-The two `record` commands use native capture. They run in the foreground for the duration of the recording. Use `--notify` for a launcher or key binding. It requests a desktop notification on completion or error and stops capture if the floating bar fails or disappears. `--copy` uses `wl-copy` on niri or `pbcopy` on macOS and copies only a command containing the recording ID.
+The two `record` commands use native capture. They run in the foreground for the duration of the recording. Use `--notify` for a launcher or key binding. It requests a desktop notification on completion or error. If the floating controls fail to open, disappear or stop responding, Pointtake stops recording and tries to save the take. `--copy` uses `wl-copy` on niri or `pbcopy` on macOS and copies only a command containing the recording ID.
 
 ### niri bindings
 
@@ -56,6 +56,8 @@ With the default Mod, the first shortcut is **Super+Shift** plus the key that ty
 ## Screen sharing on niri
 
 Pick the actual app or display in the portal. A dynamic cast can change its source during recording. Use a fixed source to draw. The bar is available on each display. Use **↕** to switch corners and **Move guide** to shift the instructions. The guide accepts marks only on the captured source. Right-click on any display to cancel.
+
+If you launch a recording while another app is full screen, niri can open the system picker behind it. Open the overview and focus **Share Screen**, or leave full screen briefly to approve the share. Recording begins only after approval.
 
 Pointtake matches the portal's PipeWire stream to niri's cast. For a scrolling tile, niri can report the window size without the origin. Pointtake then measures the same pointer in the window stream and on the display. If you move outside too quickly and see **Move back over the shared window**, move back without clicking. The original gesture and time are kept while Pointtake checks the position. The guide times out if the window stays unavailable. Close the overview and keep the shared window on a visible workspace.
 
@@ -110,7 +112,17 @@ If the desktop bar is unavailable, choose **Float controls** when offered. Chrom
 
 Select a recording and scrub to the moment or search a transcript for a phrase. **Find changes** pauses the video and compares nearby views, up to four seconds before and after the playhead. It shows a close-up when only a small region changed. Select a thumbnail to jump to the full frame. **Show marks** returns to the list. Looking for changes creates no files or marks.
 
-Some quick transitions can be missed. Step through the original frames with **,** and **.** or slow playback to **0.5×**. **Mark or draw** in replay lets you add an observation to the paused frame. **Copy moment** copies a [local inspection command](local-agent.md#follow-one-observation) with the recording ID and the selected mark number or playhead time.
+Some quick transitions can be missed. Slow playback to **0.5×** or step through the original frames. The timestamp next to the controls shows milliseconds.
+
+| Replay key | Action |
+| --- | --- |
+| **,** and **.** | Step back or forward by one recorded picture, including across long pauses. |
+| **F** | Expand the video, timeline and controls to full screen or return to the library view. |
+| **O** | Switch between the overlay view and **Original** to read text under a mark. |
+
+Use **Marks only** to hide just the pointer when both overlays are available. **Original** hides the replay layers. Controls or ink visible in the source video stay visible. Selecting a point or drawing restores the mark layer.
+
+**Mark or draw** in replay lets you add an observation to the paused frame. **Copy moment** copies a [local inspection command](local-agent.md#follow-one-observation) with the recording ID and the selected mark number or playhead time. In **Original** it also requests clean frames.
 
 ## Updates and interrupted recordings
 

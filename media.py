@@ -280,6 +280,37 @@ def align_tab(video, info):
     info["marks"].sort(key=lambda m: m["ms"])
 
 
+def align_end(video, marks):
+    """Keep the last click reachable if Stop cuts off part of a frame.
+
+    Chrome can finish its audio and video packets a few milliseconds before
+    the stop event. Move only within the last displayed picture, preserving
+    press time for narration. Never invent a match for missing footage.
+    """
+    if not marks:
+        return False
+    try:
+        end = duration(video)
+        if marks[-1]["ms"] < end - 16:
+            return False
+        last = frame_times(video)[-1]
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return False
+    changed = False
+    previous = 0
+    for mark in marks:
+        at = mark["ms"]
+        press = mark.get("press_ms", at)
+        # Leave one display refresh for playback, without crossing another
+        # gesture or the final picture boundary. A static picture may be long.
+        target = max(last, previous, end - 33)
+        if at >= end - 16 and target < at and abs(press - target) <= 250:
+            mark.update(ms=target, press_ms=press)
+            changed = True
+        previous = mark["ms"]
+    return changed
+
+
 def playback_layers(start, end, frame, size, marks, track, times):
     """Generate an overlay independent of the source's variable frame rate."""
     blank = bytes(frame[0] * frame[1] * 4)
@@ -291,7 +322,7 @@ def playback_layers(start, end, frame, size, marks, track, times):
         # frame. Show it on that same picture, never on the next layout.
         following = start + round((i + 1) * 1000 / 15)
         ink = [m for m in marks if annotations.active(m, ms) or (
-            "until_ms" in m and ms < m["ms"] < m["until_ms"] <= following
+            ms < m["ms"] < min(m.get("until_ms", end), end) <= following
             and select_frame(times, ms) == select_frame(times, m["ms"]))]
         if not ink and not point:
             yield blank
@@ -429,13 +460,15 @@ def link_marks(rows, marks):
     for number, mark in enumerate(marks, 1):
         mark.update(id=number, image=f"mark-{number:03}.jpg")
         ms = mark.get("press_ms", mark["ms"])
+        end = ms + annotations.stroke_duration(mark)
         if rows:
             # Whisper can extend the preceding segment through a pause. A click
             # at the onset of speech can slightly precede the next timestamp.
-            def rank(i, ms=ms):
+            # A drawing can span several phrases before the pen lifts.
+            def rank(i):
                 row = rows[i]
                 start = row["start_ms"]
-                distance = max(start - ms, ms - row["end_ms"], 0)
+                distance = max(start - end, ms - row["end_ms"], 0)
                 return (abs(start - ms) > 350, distance, abs(start - ms))
 
             index = min(range(len(rows)), key=rank)
@@ -443,6 +476,12 @@ def link_marks(rows, marks):
             if distance <= 2000:
                 rows[index]["marks"].append(number)
                 mark["segment"] = index + 1
+                for i in range(index + 1, len(rows)):
+                    if rows[i]["start_ms"] >= end:
+                        break
+                    if rows[i]["start_ms"] >= ms:
+                        rows[i]["marks"].append(number)
+                        mark.setdefault("segments", [index + 1]).append(i + 1)
 
 
 REPORT_VERSION = 3
@@ -544,6 +583,8 @@ def write_report(dest, rows, marks, overview, engine="small", requested="small",
                   "Positions are percentages from the left and top. Speech links are approximate.", ""])
     for m in marks:
         ref = f"speech {m['segment']}" if "segment" in m else "no nearby speech"
+        if "segments" in m:
+            ref = "speech " + ", ".join(map(str, m["segments"]))
         location = ("whole frame" if m.get("kind") == "frame" else
                     f"at ({m['x']:.1%}, {m['y']:.1%})")
         lines.append(f"- [{timestamp(m['ms'])} · {mark_label(m)}]({m['image']}) {location} · {ref}")

@@ -146,6 +146,17 @@ def byte_range(header, size):
     return first, last
 
 
+def finish_recording(folder):
+    media.finalize(folder)
+    video = media.recording(folder)
+    data = load(folder)
+    tab = data.get("surface") == "browser"
+    if tab:
+        media.align_tab(video, data)
+    if media.align_end(video, data["marks"]) or tab:
+        save(folder, data)
+
+
 def change(folder, action, body):
     if action == "folder":
         open_local(folder)
@@ -215,11 +226,7 @@ def change(folder, action, body):
             pointer.tab_saved(folder.name)
         return {}
     elif action == "finish":
-        media.finalize(folder)
-        data = load(folder)
-        if data.get("surface") == "browser":
-            media.align_tab(media.recording(folder), data)
-            save(folder, data)
+        finish_recording(folder)
     else:
         raise ValueError
     return describe(folder)
@@ -355,7 +362,7 @@ class Handler(BaseHTTPRequestHandler):
                             data["resizes"] = session.track.resizes
                             annotations.limit_overlays(data["marks"], data["resizes"])
                         save(folder, data)
-                        media.finalize(folder)
+                        finish_recording(folder)
                     except (OSError, ValueError, subprocess.SubprocessError):
                         session.error = "Saving interrupted. Try recovering this recording."
                 elif not session.started:

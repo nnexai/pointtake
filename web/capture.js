@@ -1,6 +1,7 @@
 'use strict';
 
 const alreadyRecording = 'Another window or command is recording. Stop and save there first.';
+let desktopPlatform;
 
 function enqueue(c, action, data) {
   c.pending = c.pending.then(async () => {
@@ -224,6 +225,7 @@ async function desktopRecord(c, surface) {
   c.native = true;
   c.pointer = new AbortController();
   $('prepare').textContent = 'Choose the ' + (surface === 'window' ? 'window' : 'screen') + ' in the system picker…';
+  if (desktopPlatform === 'niri') $('prepare').textContent += ' If hidden, open the overview and focus Share Screen.';
   $('abortSetup').hidden = false;
   $('abortSetup').onclick = () => {
     if (capture !== c || c.take) return;
@@ -410,6 +412,7 @@ window.addEventListener('pagehide', () => {
   if (c.take) navigator.sendBeacon(base + c.take.id + '/release', c.take.owner);
 });
 function configureCapture({status, helper, help, shortcuts}) {
+  desktopPlatform = shortcuts;
   if (helper) $('helperPath').textContent = helper;
   const ready = status === 'ready';
   $('desktopOption').hidden = !ready;

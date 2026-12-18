@@ -164,7 +164,7 @@ $('backFrame').onclick = () => stepFrame(-1);
 $('nextFrame').onclick = () => stepFrame(1);
 window.addEventListener('keydown', event => {
   if (capture || pendingInk || !current?.ready || document.querySelector('dialog[open]') ||
-      event.ctrlKey || event.altKey || event.metaKey || event.target.matches('input, select, textarea')) return;
+      event.ctrlKey || event.altKey || event.metaKey || event.target.matches('input:not(#scrub), select, textarea')) return;
   if (event.repeat && ['f', 'o'].includes(event.key)) return;
   if (event.key === 'f' && !expand.hidden) {
     event.preventDefault();

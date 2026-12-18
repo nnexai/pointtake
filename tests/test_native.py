@@ -178,12 +178,12 @@ Path('stopped').touch()
         panel = self.session.panel = Mock()
         self.session.require_panel = True
         with patch.object(native.time, "monotonic", return_value=100) as clock:
-            panel.read.return_value = b"ready"
+            panel.packets.return_value = [b"ready"]
             self.session.panel_event()
             self.assertTrue(self.session.controls_available())
             self.assertEqual(json.loads(panel.send.call_args.args[0]), {"ping": True})
             clock.return_value = 103
-            panel.read.return_value = b"pong"
+            panel.packets.return_value = [b"pong"]
             self.session.panel_event()
             clock.return_value = 106
             self.assertTrue(self.session.controls_available())

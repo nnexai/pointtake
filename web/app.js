@@ -116,6 +116,12 @@ function speechRows(segments) {
     for (const id of segment.marks) {
       const mark = marks[id - 1];
       if (!mark) continue;
+      if (mark.dataset.segment !== undefined) {
+        // Keep the jump at the first phrase of a multi-sentence drawing.
+        mark.title += ' ' + segment.text;
+        mark.querySelector('.excerpt').textContent = mark.title;
+        continue;
+      }
       const excerpt = document.createElement('span');
       excerpt.className = 'excerpt';
       excerpt.textContent = mark.title = segment.text;
@@ -180,6 +186,9 @@ function paintPins(player, overlay, ms, previous) {
     pin.style.top = (top + m.y * h) + 'px';
     const label = document.createElement('b');
     label.textContent = i + 1;
+    // Keep the number visible at the edges without moving the target.
+    if (left + (1 - m.x) * w < 62) label.classList.add('insetLeft');
+    if (top + m.y * h < 36) label.classList.add('below');
     pin.append(label);
     overlay.append(pin);
   }

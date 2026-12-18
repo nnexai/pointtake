@@ -171,13 +171,13 @@ class PanelProcess:
 
     def __init__(self, options):
         self.writer = threading.Lock()
+        self.partial = b""
         if sys.platform == "darwin":
             command = [Path(__file__).with_name("pointtake-mark")]
             env = None
         else:
             command = ["/usr/bin/python3", Path(__file__).with_name("controls.py")]
             env = dict(os.environ, GDK_BACKEND="wayland", GSK_RENDERER="cairo")
-        # No read-ahead: select must see a stop queued immediately after a mark.
         self.process = subprocess.Popen(command, env=env, stdin=subprocess.PIPE,
                                         stdout=subprocess.PIPE, bufsize=0, start_new_session=True)
         try:
@@ -209,8 +209,17 @@ class PanelProcess:
                     raise BrokenPipeError
                 data = data[written:]
 
-    def read(self):
-        return self.process.stdout.readline(262144).rstrip(b"\n")
+    def packets(self):
+        # A large drawing can span several pipe buffers. Never wait here
+        # for a missing newline if the helper stalls halfway through writing.
+        chunk = os.read(self.fileno(), 65536)
+        if not chunk:
+            return [b""]
+        lines = (self.partial + chunk).split(b"\n")
+        if any(len(line) > 262144 for line in lines):
+            raise ValueError("Invalid annotation packet")
+        self.partial = lines.pop()
+        return lines
 
     def close(self):
         with self.writer:
@@ -281,26 +290,26 @@ def serve(handler, path, request, take=None):
                     return
                 if panel in ready:
                     try:
-                        packet = panel.read()
-                        if not packet:
-                            raise ConnectionError
-                        if packet == b"ready":
-                            send({"panel": True})
-                            continue
-                        if packet == b"stop":
-                            send({"stop": True})
-                            return
-                        event = json.loads(packet)
-                        if not isinstance(event, dict):
-                            raise ValueError
-                        if event == {"command": "arm"}:
-                            if tab and take in linked:
-                                send({"arm": True})
-                            continue
-                        output = event.pop("output")
-                        event.pop("frame")
-                        reply = relay(event, send, False)
-                        panel.send(json.dumps({"output": output, "reply": reply.decode()}).encode())
+                        for packet in panel.packets():
+                            if not packet:
+                                raise ConnectionError
+                            if packet == b"ready":
+                                send({"panel": True})
+                                continue
+                            if packet == b"stop":
+                                send({"stop": True})
+                                return
+                            event = json.loads(packet)
+                            if not isinstance(event, dict):
+                                raise ValueError
+                            if event == {"command": "arm"}:
+                                if tab and take in linked:
+                                    send({"arm": True})
+                                continue
+                            output = event.pop("output")
+                            event.pop("frame")
+                            reply = relay(event, send, False)
+                            panel.send(json.dumps({"output": output, "reply": reply.decode()}).encode())
                     except (OSError, ValueError, KeyError):
                         panels.pop(take, None)
                         panel.close()

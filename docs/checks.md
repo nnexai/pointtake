@@ -21,8 +21,8 @@ python tests/tabs.py
 python tests/footage.py
 ```
 
-- **Library** exercises replay, frame stepping, drawing, finding an unmarked error message, file actions, Trash, Undo, restore after restart, interrupted takes, narrow layouts and theme switching.
-- **Capture** feeds a generated canvas and tone into Chrome's MediaRecorder. It covers the three source choices, a changed choice, cancellation, microphone denial, floating controls and stop. A simulated desktop producer and control pipes cover startup, source loss, recording, replay and export without sharing a real screen.
+- **Library** exercises replay, full screen, overlay visibility, frame stepping, drawing, finding an unmarked error message, file actions, Trash, Undo, restore after restart, interrupted takes, narrow layouts and theme switching.
+- **Capture** feeds a generated moving canvas and tone into Chrome's MediaRecorder. It covers the three source choices, a changed choice, cancellation, microphone denial, floating controls and stopping immediately after a mark. A simulated desktop producer and control pipes cover startup, source loss, recording, replay and export without sharing a real screen.
 - **Tabs** records a generated page. It checks an unrelated tab, switching away and back, relinking, a hover shortcut, a click, a three-stroke arrow, stopping during the drawing delay and projection across five viewport sizes. The temporary test extension has access to a local fixture so Playwright can simulate pressing its toolbar icon.
 - **Footage** runs the agent commands on generated clips. It checks sparse frames, a brief unmarked dialog, a small error message, clean crops, an animated drawing, the pointer and audio timing in clips. H.264 checks run when the local FFmpeg installation has a working encoder.
 
@@ -43,14 +43,16 @@ These four one-minute samples used the same three button names, a moving clock a
 
 | Source and controls | Recording MB/min | Export MB | Mark to speech | Playing overlay to speech | Gesture to exported frame | Replay vs export clock |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Chromium tab, clicks | 0.844 | 0.877 | 19.44 | 14.22 | 68 | 0 |
-| Chromium tab, hover shortcut and clicks | 0.845 | 0.743 | 16.56 | 39.96 | 45 | 0 |
-| niri, GTK app window | 1.339 | 0.785 | 62.31 | 88.87 | 95 | 0 |
-| niri, entire screen | 2.530 | 1.347 | 77.69 | 69.94 | 109 | 0 |
+| Chromium tab, clicks | 0.840 | 0.861 | 14.44 | 20.30 | 77 | 0 |
+| Chromium tab, hover shortcut and clicks | 0.839 | 0.731 | 15.56 | 48.64 | 57 | 0 |
+| niri, GTK app window | 1.331 | 0.784 | 59.69 | 68.12 | 106 | 0 |
+| niri, entire screen | 2.519 | 1.365 | 88.69 | 86.58 | 105 | 0 |
 
 The tab measured 1280 × 720. The two desktop runs used an isolated niri 26.04 session with a virtual display, the system picker, PipeWire, a simulated microphone and synthetic input. The app window measured 900 × 944 and the screen 1440 × 960. Each desktop run repeated a hover shortcut, click, arrow and circle three times. Horizontal error stayed below one pixel on the 1280-wide test pattern. The sample app received no annotation clicks. Stopping cleared the casts and control layers.
 
-Shorter checks on niri covered two virtual displays, changing scale, window shadows, resizing, cancellation, quick double clicks, the terminal launcher and stopping during the drawing delay. These checks cover virtual displays. Physical hardware, motion, load and encoder settings can change timing and size. Speech recognition timestamps can be less precise than the waveform measurements.
+Shorter checks on niri covered two virtual displays, changing scale, window shadows, resizing, cancellation, quick double clicks, the terminal launcher and stopping during the drawing delay. With `--notify`, killing or suspending the floating controls while recording caused the recorder to stop and save, including on an idle screen. These checks cover virtual displays. Physical hardware, motion, load and encoder settings can change timing and size. Speech recognition timestamps can be less precise than the waveform measurements.
+
+An additional Chrome check placed a point in the upper-right corner and issued Stop in the same browser task. Before adjusting for the last encoded picture, five of thirteen generated recordings ended 9–14 ms before the point. In a repeat with the adjustment, all thirteen showed the point and its label. A separate generated error lasting 267 ms was detected in replay and in the agent's nearby views even when the speaker reacted later.
 
 ## Try a real desktop with sample content
 

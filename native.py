@@ -252,7 +252,13 @@ class Session:
         return "p" if "x" in mark else "t"
 
     def panel_event(self):
-        packet = self.panel.read()
+        for packet in self.panel.packets():
+            if self.handle_panel(packet):
+                return True
+            if not self.panel:
+                break
+
+    def handle_panel(self, packet):
         if not packet:
             self.close_panel()
         elif packet == b"flushed":
@@ -421,6 +427,9 @@ def record(url, options):
                 raise ValueError("Check system capture support and stop any other recording first.")
             print("Choose a source in the system picker. Stop with the floating bar or Ctrl+C.",
                   file=sys.stderr, flush=True)
+            if sys.platform.startswith("linux") and os.environ.get("NIRI_SOCKET"):
+                print("If the picker is hidden, open the niri overview and focus Share Screen.",
+                      file=sys.stderr, flush=True)
             warned = False
             for line in response:
                 packet = json.loads(line)

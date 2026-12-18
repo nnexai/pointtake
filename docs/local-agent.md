@@ -46,7 +46,7 @@ A moment query returns nearby narration and marks, plus the paths below relative
 | Field | Meaning |
 | --- | --- |
 | `frames` | Up to three pictures at the selected time and 1.5 seconds before and after. `ms` is the requested time. `frame_ms` is the actual video frame on screen then. A static picture can last several seconds. |
-| `scenes` | Up to three additional views found within four seconds on either side. Check here for a dialog or message that disappeared before the speaker mentioned it. |
+| `scenes` | Up to three additional views from four seconds on either side. The interval extends through a long selected drawing. Check here for a dialog or message that disappeared before the speaker mentioned it. |
 | `scenes[].change` | A close-up of a small region that differs from the similar frame at `compared_ms`. This is a pixel comparison. Animation, clocks and other incidental changes can also appear. |
 | `detail` | A crop from the original picture around a selected point or drawing. With no active mark, a known pointer location can supply the crop instead. `mark` and `pointer` say which was used. Ambiguous targets can have no crop. |
 | `contact_sheet` | A timestamped overview when available. Inspect individual files for small text. |
@@ -73,6 +73,7 @@ Clips are local WebM files with audio. An annotated clip draws the pointer, ring
 
 - A point has `ms`, `x` and `y`. Coordinates run from 0 to 1 from the top left of the encoded picture, including any padding. A whole-frame mark has `kind: "frame"` and no position.
 - A drawing adds `strokes`. Each stroke contains ordered `[x, y, elapsed_ms]` samples timed from the initial press. Paused replay and exported pictures show the completed drawing. Playback reveals it progressively.
-- When a Chrome resize straddles the press, `press_ms` preserves the input time for speech linking and `ms` locates the matching picture. `until_ms` can end a projection early at a layout change.
+- When a Chrome resize straddles a press or Stop cuts the last frame short, `press_ms` preserves the input time for speech linking and `ms` locates the matching picture. `until_ms` can end a projection early at a layout change.
+- In an export, `segment` is the primary one-based speech link. When you speak several phrases while drawing, `segments` lists all the linked phrases. Searching for a later phrase can take you back to the start of the drawing.
 - The optional pointer track stores only changes. `[ms, x, y]` means the cursor was observed there. `[ms]` means unavailable. A teal dot represents the pointer in replay. Its presence alone does not establish a click or an intention.
 - Speech links are approximate. A mark may have no nearby segment. When a spoken time and a picture disagree, inspect the surrounding video and listen to the original audio.

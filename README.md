@@ -64,7 +64,7 @@ Setup needs internet access. The installer puts the app in `~/.local/opt/pointta
 
 ## Revisit any moment
 
-Select **Saved recordings**, then a take. Scrub the thumbnail strip, click a mark or step through frames with **,** and **.** Choose **Transcribe** to search the narration and jump to a phrase. **Mark or draw** in replay can add a new observation anywhere in the video. The original recording stays intact.
+Select **Saved recordings**, then a take. Scrub the thumbnail strip, click a mark or step through frames with **,** and **.** Press **F** for full screen. Press **O** to see the original picture under the overlays. **Transcribe** lets you search the narration and jump to a phrase. **Mark or draw** in replay can add a new observation anywhere in the video. The original recording stays intact.
 
 Missed a disappearing error? Jump to where you mentioned it and choose **Find changes**. Pointtake checks four seconds on either side for different views, including small changes. Select a thumbnail to see the full frame. **Copy moment** gives your agent a way to inspect the surrounding video and narration.
 

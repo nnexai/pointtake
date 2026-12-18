@@ -245,6 +245,7 @@ for line in sys.stdin:
         def panel(options):
             helper = panel_class.__new__(panel_class)
             helper.writer = threading.Lock()
+            helper.partial = b""
             helper.process = subprocess.Popen([sys.executable, "-c", control], stdin=subprocess.PIPE,
                                               stdout=subprocess.PIPE, bufsize=0)
             helper.send(json.dumps(options).encode())

@@ -123,11 +123,30 @@ class ExplorationTests(unittest.TestCase):
         data = self.query("context", "latest", "--mark", "1")
         self.assertEqual(data["clip_command"],
                          f"pointtake clip {self.take.name} --from 00:00.000 --to 00:08.600 --annotated")
+        self.assertEqual([r["marks"] for r in data["segments"]], [[1], [1]])
+        self.assertEqual(self.query("context", "d", "--find", "size")["selected_mark"], 1)
+        report = self.query("context", "d")
+        timeline = json.loads(Path(report["timeline"]).read_text())
+        self.assertEqual(timeline["marks"][0]["segment"], 1)
+        self.assertEqual(timeline["marks"][0]["segments"], [1, 2])
+        self.assertIn("speech 1, 2", Path(report["walkthrough"]).read_text())
+        self.assertEqual(self.query("context", "d"), report)
+
+    def test_speech_during_drawing_beats_an_earlier_comment(self):
+        drawing = dict(ms=1600, x=.1, y=.1, strokes=[[[.1, .1, 0], [.2, .5, 5200]]])
+        pointtake.save(self.take, dict(self.info, marks=[drawing]))
+        rows = self.query("transcript", "latest")["segments"]
+        self.assertEqual([r["marks"] for r in rows], [[], [1]])
+        data = self.query("context", "latest", "--find", "fix")
+        self.assertEqual(data["at_ms"], 1600)
+        self.assertIn("Fix the size", [r["text"] for r in data["segments"]])
 
     def test_search_disambiguates_without_extracting_unrequested_files(self):
         result = self.query("context", "d", "--find", "THE")
         self.assertEqual([x["at_ms"] for x in result["matches"]], [550, 6200])
         self.assertIn(" --at 00:06.200", result["matches"][1]["inspect"])
+        clean = self.query("context", "d", "--find", "the", "--clean")
+        self.assertTrue(all(m["inspect"].endswith(" --clean") for m in clean["matches"]))
         self.assertEqual(self.query("context", "d", "--find", "missing")["matches"], [])
         with self.assertRaises(ValueError):
             self.query("context", "d", "--find", " ")
@@ -211,6 +230,31 @@ class ExplorationTests(unittest.TestCase):
         with patch.object(media, "keyframes", return_value=frames):
             media.align_tab(self.take / "take.webm", info)
         self.assertEqual(info["resizes"], [1250])
+
+    def test_instant_stop_preserves_last_click_and_original_press(self):
+        # A real Chrome take ended at 521 ms with the last point at 531 ms.
+        marks = [dict(ms=420, x=.1, y=.1), dict(ms=531, x=.99, y=.01)]
+        media.duration.return_value = 521
+        media.frame_times.return_value = [50, 340, 492]
+        self.assertTrue(media.align_end(self.take / "take.webm", marks))
+        self.assertEqual(marks, [dict(ms=420, x=.1, y=.1), dict(ms=492, press_ms=531, x=.99, y=.01)])
+        self.assertEqual(annotations.normalized(marks), marks)
+        pointtake.save(self.take, dict(self.info, marks=marks))
+        result = self.query("context", "d", "--mark", "2")
+        self.assertEqual(result["at_ms"], 492)
+        selected = next(f for f in result["frames"] if f["ms"] == result["at_ms"])
+        self.assertEqual((selected["frame_ms"], selected["marks"]), (492, [2]))
+
+    def test_end_alignment_stays_on_the_last_picture_and_keeps_order(self):
+        media.duration.return_value = 5000
+        media.frame_times.return_value = [0, 120]
+        video = self.take / "take.webm"
+        marks = [dict(ms=4981), dict(ms=5016), dict(ms=5100, press_ms=5090), dict(ms=7500)]
+        self.assertTrue(media.align_end(video, marks))
+        self.assertEqual(marks, [dict(ms=4981), dict(ms=4981, press_ms=5016),
+                                dict(ms=4981, press_ms=5090), dict(ms=7500)])
+        self.assertFalse(media.align_end(video, marks))
+        self.assertFalse(media.align_end(video, []))
 
     def test_thumbnail_novelty_preserves_short_unmarked_change(self):
         base, flash, settle = [bytes([v] * 90) for v in (240, 26, 142)]

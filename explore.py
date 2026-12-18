@@ -288,11 +288,17 @@ def inspect(folder, take, opts):
                 # the wrong occurrence or create hundreds of unwanted files.
                 for match in matches:
                     match["inspect"] = f"pointtake context {folder.name} --at {media.timestamp(match['at_ms'])}"
+                    if opts.clean:
+                        match["inspect"] += " --clean"
                 return dict(take=folder.name, matches=matches)
             opts.at = matches[0]["at_ms"]
             if len(matches[0]["marks"]) == 1:
                 opts.mark = matches[0]["marks"][0]
-        start, opts.end = max(0, opts.at - media.NEARBY_MS), min(length, opts.at + media.NEARBY_MS)
+        start = max(0, opts.at - media.NEARBY_MS)
+        # Include the explanation given during a long drawing, including
+        # speech that began several seconds after the first stroke.
+        duration = annotations.stroke_duration(marks[opts.mark - 1]) if opts.mark else 0
+        opts.end = min(length, opts.at + max(media.NEARBY_MS, duration + 1000))
         nearby = dict(at_ms=opts.at, from_ms=start, to_ms=opts.end, engine=speech["engine"],
                       segments=[r for r in rows if r["start_ms"] <= opts.end and start <= r["end_ms"]],
                       marks=[dict(m, id=i) for i, m in enumerate(marks, 1)

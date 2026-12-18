@@ -102,6 +102,27 @@ class PointerTests(unittest.TestCase):
             with self.assertRaises(BrokenPipeError):
                 panel.send(b"done")
 
+    def test_partial_drawing_leaves_the_recorder_free_to_handle_stop(self):
+        receive, send = os.pipe()
+        with os.fdopen(receive, "rb", buffering=0) as source, os.fdopen(send, "wb", buffering=0) as sink:
+            panel = pointer.PanelProcess.__new__(pointer.PanelProcess)
+            panel.process = Mock(stdout=source)
+            panel.partial = b""
+            sink.write(b"ready\n{\"strokes\":")
+            self.assertEqual(panel.packets(), [b"ready"])
+            for _ in range(32):
+                sink.write(b" " * 2048)
+                self.assertEqual(panel.packets(), [])
+            sink.write(b"[]}\nstop\n")
+            mark, command = panel.packets()
+            self.assertEqual(json.loads(mark), {"strokes": []})
+            self.assertEqual(command, b"stop")
+            self.assertFalse(panel.partial)
+            panel.partial = b"x" * 262144
+            sink.write(b"x")
+            with self.assertRaises(ValueError):
+                panel.packets()
+
     def test_desktop_pipe_mark_time_and_stop(self):
         # Real pipes with both launch paths. Queue stop in the same write as
         # the last event to catch read-ahead blocking select indefinitely.

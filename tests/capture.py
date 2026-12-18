@@ -59,7 +59,7 @@ devices.getUserMedia = async () => {
 """
 
 
-def stop_shortcut(page, root):
+def stop_shortcut(page, root, *, last_click=False):
     # A slow or backgrounded browser may not have encoded a single WebM
     # chunk after one second. Wait for output from the actual recorder.
     page.bring_to_front()
@@ -70,13 +70,29 @@ def stop_shortcut(page, root):
         if time.monotonic() > deadline:
             raise AssertionError("The recorder delivered no saved bytes")
         page.wait_for_timeout(25)
-    page.click("#stop")
+    if last_click:
+        page.evaluate("""() => {
+          addMark(capture, performance.now() - capture.start, .99, .01);
+          $('stop').click();
+        }""")
+    else:
+        page.click("#stop")
     page.wait_for_selector("#newTake:enabled")
     if page.inner_text("#status") == "Interrupted":
         probe = subprocess.run(["ffprobe", "-v", "error", "-show_entries",
                                 "stream=codec_name,codec_type", saved], capture_output=True, text=True)
         raise AssertionError(f"Interrupted after {saved.stat().st_size} bytes, streams {probe.stdout!r}")
     expect(page.locator("#status")).to_have_text("Replay")
+    if last_click:
+        page.click("#marks button")
+        page.wait_for_selector(".pin b")
+        wait_for(page, "video.readyState >= 2 && !video.seeking && video.paused")
+        assert page.evaluate("""() => {
+          const label = document.querySelector('.pin b').getBoundingClientRect();
+          const box = $('overlay').getBoundingClientRect();
+          return current.marks[0].ms <= Math.round(video.duration * 1000)
+              && label.top >= box.top && label.right <= box.right;
+        }""")
 
 
 def check_desktop_window(context, url):
@@ -310,7 +326,7 @@ def check(root, page):
         expect(page.locator("#error")).to_contain_text("Another window")
         assert page.evaluate("streams.length === 1 && !capture")
         assert shortcut.evaluate("capture.recorder.state === 'recording'")
-        stop_shortcut(shortcut, root)
+        stop_shortcut(shortcut, root, last_click=True)
         # The next trusted shortcut can come from replay. Don't leave
         # the previous recording, stills or file locations on display.
         shortcut.wait_for_selector("#thumbnails canvas")

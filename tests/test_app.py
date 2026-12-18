@@ -1,4 +1,6 @@
 import json
+import subprocess
+import sys
 import threading
 import unittest
 from http.client import HTTPConnection
@@ -166,8 +168,24 @@ class LocalServerTests(unittest.TestCase):
         with patch.dict(app.pointer.panels, {take["id"]: panel}):
             self.request(path + "preview/3", b"frame", 403, Origin="http://example.org")
             self.request(path + "preview/3", b"frame", 404)
+            self.request(path + "changes/0", code=404)
+            self.request(path + "still/0", code=404)
             panel.send.assert_not_called()
         self.assertEqual([p.name for p in (self.root / take["id"]).iterdir()], ["info.json"])
+
+    def test_find_changes_is_read_only_and_respects_the_playback_window(self):
+        folder, path = self.replay([])
+        times = [0, 1500, 8200, 8340, 12100, 12700]
+        with patch.object(media, "frame_times", return_value=times), \
+                patch.object(media, "scene_times", return_value={1500: None, 8340: (8200, [[.2, .4], [.4, .6]])}) as scan:
+            result = json.loads(self.request(path + "changes/8250"))
+            self.assertEqual(result, [dict(frame_ms=1500, ms=4250, change=None),
+                                      dict(frame_ms=8340, ms=8340, change=[[.2, .4], [.4, .6]])])
+            scan.assert_called_once_with(folder / "take.webm", [1500, 8200, 8340, 12100],
+                                         limit=4, covered={8200})
+            self.request(path + "changes/-1", code=404)
+            self.request(path + "changes/0", "h", code=404)
+            self.assertEqual([p.name for p in sorted(folder.iterdir())], ["info.json", "take.webm"])
 
     def test_tab_pointer_changes_require_an_active_tab_and_valid_samples(self):
         other = json.loads(self.request("/test/new", b"window"))
@@ -196,6 +214,86 @@ class LocalServerTests(unittest.TestCase):
         self.assertEqual(len(json.loads(self.request("/test/takes"))), 1)
         self.request("/test/" + take["id"] + "/release", take["owner"])
         self.assertFalse(json.loads(self.request("/test/recording")))
+
+    def test_desktop_session_orders_delayed_ink_and_rejects_competing_commands(self):
+        # Use real HTTP, pipes and lifecycle with no devices or platform UI.
+        worker = """
+import json, sys, time
+from pathlib import Path
+Path('stream.part').write_bytes(b'sample')
+print(json.dumps(dict(started=round(time.time()*1000)-900, frame=[1280,720])), flush=True)
+for ms, size in [(250, [800,600]), (750, [1280,720])]:
+    print(json.dumps(dict(ms=ms, size=size, rect=[0,0,*size], cursor=None)), flush=True)
+sys.stdin.read()
+"""
+        control = """
+import json, sys
+opts = json.loads(input())
+print('ready', flush=True)
+for line in sys.stdin:
+    event = json.loads(line)
+    if 'arm' in event:
+        print(json.dumps(dict(output='test', frame=opts['frame'], at=opts['started']+650,
+                              size=[800,600], x=.25, y=.75)), flush=True)
+    if 'flush' in event:
+        print(json.dumps(dict(output='test', frame=opts['frame'], at=opts['started']+450,
+                              size=[800,600], x=0, y=0, strokes=[[[0,0,0],[1,1,145]]])), flush=True)
+        print('flushed', flush=True)
+"""
+        panel_class = app.pointer.PanelProcess
+
+        def panel(options):
+            helper = panel_class.__new__(panel_class)
+            helper.writer = threading.Lock()
+            helper.process = subprocess.Popen([sys.executable, "-c", control], stdin=subprocess.PIPE,
+                                              stdout=subprocess.PIPE, bufsize=0)
+            helper.send(json.dumps(options).encode())
+            return helper
+
+        def finish(folder):
+            (folder / "stream.part").rename(folder / "take.webm")
+
+        conn = HTTPConnection(self.server.host, timeout=5)
+        self.addCleanup(conn.close)
+        with patch.object(app.native, "status", return_value="ready"), \
+                patch.object(app.native, "command", return_value=[sys.executable, "-c", worker]), \
+                patch.object(app.pointer, "PanelProcess", side_effect=panel), \
+                patch.object(app.media, "finalize", side_effect=finish):
+            conn.request("POST", "/test/desktop/window", "", {"Origin": "http://" + self.server.host})
+            with conn.getresponse() as response:
+                self.assertEqual(response.status, 200)
+                take = json.loads(response.readline())
+                path = "/test/" + take["id"] + "/"
+                while json.loads(response.readline()).get("guide") != "ready":
+                    pass
+                self.request("/test/new", "browser", 409)
+                self.request("/test/desktop/monitor", "", 409)
+                self.request("/test/" + "0"*32 + "/desktop/stop", "", 409)
+                self.request(path + "release", take["owner"], 409)
+                self.request(path + "mark", '{"ms":100}', 409)
+                self.request(path + "desktop/arm", "")
+                while "mark" not in json.loads(response.readline()):
+                    pass
+                self.request(path + "desktop/frame", "")
+                self.request(path + "desktop/stop", "")
+                saved = json.loads(response.read().splitlines()[-1])
+        self.assertEqual(saved, dict(finished=take["id"], cancelled=False, error=None))
+        data = app.load(self.root / take["id"])
+        drawing, point, stamp = data["marks"]
+        self.assertEqual(drawing["strokes"], [[[.125, 0, 0], [.875, 1, 145]]])
+        self.assertEqual((drawing["ms"], point["ms"], stamp["kind"]), (450, 650, "frame"))
+        self.assertEqual((drawing["until_ms"], point["until_ms"]), (750, 750))
+        self.assertFalse((self.root / "pointer.sock").exists())
+        self.assertFalse(app.ACTIVE or app.DESKTOP or app.CAPTURE_LOCK.locked())
+
+    def test_cancelled_system_picker_leaves_no_take_or_active_session(self):
+        cancel = 'print(\'{"cancelled":true}\', flush=True)'
+        with patch.object(app.native, "status", return_value="ready"), \
+                patch.object(app.native, "command", return_value=[sys.executable, "-c", cancel]):
+            result = json.loads(self.request("/test/desktop/monitor", ""))
+        self.assertEqual(result, dict(finished=None, cancelled=True, error=None))
+        self.assertFalse(list(self.root.iterdir()))
+        self.assertFalse(app.ACTIVE or app.DESKTOP or app.CAPTURE_LOCK.locked())
 
     def test_annotate_any_frame_rejects_stale_edits_and_preserves_old_exports(self):
         folder, path = self.replay([{"ms": 100, "kind": "frame"}])
@@ -254,8 +352,9 @@ class LocalServerTests(unittest.TestCase):
         self.request(path + "skip", '{"index":0,"ms":100}', 400)
         self.assertEqual(app.load(folder)["marks"][0], {"ms": 100, "kind": "frame"})
         row = dict(start_ms=10, end_ms=250, text="Sample", marks=[])
-        with patch.object(media, "transcribe", return_value=([row], "small")), patch.object(
-                media, "frame_times", return_value=[80, 120]), patch.object(media, "screenshot") as shot:
+        with patch.object(media, "transcribe", return_value=([row], "small")), \
+                patch.object(media, "frame_times", return_value=[80, 120]), \
+                patch.object(media, "storyboard", return_value=[]), patch.object(media, "screenshot") as shot:
             self.request(path + "export", '{"engine":"small","revision":"0/0"}')
             self.assertEqual(shot.call_args_list[0].args[2:], (80, None))
             self.assertEqual(shot.call_args_list[1].args[3]["x"], .5)

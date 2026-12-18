@@ -115,5 +115,18 @@ Icon=$app/web/icon.svg
 Categories=AudioVideo;Recorder;
 Terminal=false
 DESKTOP
+    if command -v niri >/dev/null; then
+        cat >> "$HOME/.local/share/applications/pointtake.desktop" <<DESKTOP
+Actions=RecordWindow;RecordScreen;
+
+[Desktop Action RecordWindow]
+Name=Record a window and copy agent command
+Exec="$bin/pointtake" record window --copy --notify
+
+[Desktop Action RecordScreen]
+Name=Record a screen and copy agent command
+Exec="$bin/pointtake" record screen --copy --notify
+DESKTOP
+    fi
 fi
 echo "Installed. Start with $bin/pointtake"

@@ -218,7 +218,7 @@ def analyse(take, cues, clicks, replay, shown):
 
     print("max playing overlay vs speech ms", round(max(playing), 2))
     assert min(scores) > 0.35 and max(playing) < 250 and max(sound) < 200
-    assert max(picture) < 250 and max(seek) < 250 and max(offsets) < 150
+    assert max(picture) < 250 and max(seek) < 250 and max(offsets) == 0
     assert max(centers) < 3 and len(interval) == len(cues)
     assert sum(asr) >= 0.8 * len(cues)
 
@@ -307,14 +307,18 @@ def run(root, count):
             for mark in ui.locator("#marks button").all():
                 mark.click()
                 ui.wait_for_selector(".pin")
-                wait_for(ui, '!document.querySelector("video").seeking')
+                # Check the displayed picture. Chrome can hold an earlier
+                # decoded frame on a paused seek. In that case Pointtake
+                # replaces it with the local still at the requested PTS.
+                wait_for(ui, """!video.seeking && video.readyState >= 2 && frameTimes.length &&
+                    (!still.hidden || decoded === frameTimes[Math.max(0,
+                      indexAt(frameTimes, Math.round(video.currentTime * 1000)))])""")
                 replay.append(
                     ui.evaluate("""() => {
-                  const video=document.querySelector('video')
                   const c=document.createElement('canvas')
                   c.width=1280;c.height=720
                   const ctx=c.getContext('2d')
-                  ctx.drawImage(video,0,0,1280,720)
+                  ctx.drawImage(still.hidden ? video : still,0,0,1280,720)
                   let bits=0
                   for(let j=0;j<16;j++) if(ctx.getImageData(j*60+30,35,1,1).data[0]>127)bits+=1<<j
                   return bits

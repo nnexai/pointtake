@@ -81,6 +81,14 @@ def listing(parent):
     return sorted(rows, key=lambda x: -x["created"])
 
 
+def choices(parent, selected=None):
+    """Keep live drawings and other large fields out of menu updates."""
+    fields = ("id", "created", "size", "surface", "ready", "active", "transcribed", "exported")
+    return [take if take["id"] == selected else
+            {**{key: take.get(key) for key in fields}, "mark_count": len(take["marks"])}
+            for take in listing(parent)]
+
+
 def move_take(folder, restore):
     trash = trash_dir()
     trash.mkdir(mode=0o700, exist_ok=True)
@@ -203,6 +211,8 @@ def change(folder, action, body):
         ack = pointer.pending.get(token)
         if ack:
             ack.put(b"p" if "x" in mark else b"t")
+        if viewport is not None:
+            pointer.tab_saved(folder.name)
         return {}
     elif action == "finish":
         media.finalize(folder)
@@ -303,7 +313,7 @@ class Handler(BaseHTTPRequestHandler):
             PROCESSING.release()
         self.reply(result)
 
-    def record_desktop(self, surface):
+    def record_desktop(self, surface, require_panel):
         if not native.command() or not CAPTURE_LOCK.acquire(blocking=False):
             return self.reply({}, 409)
         folder = ROOT / uuid.uuid4().hex
@@ -323,7 +333,7 @@ class Handler(BaseHTTPRequestHandler):
             if ACTIVE:
                 return self.reply({}, 409)
             folder.mkdir(mode=0o700)
-            session = native.Session(folder, surface, send, append, self.connection)
+            session = native.Session(folder, surface, send, append, self.connection, require_panel=require_panel)
             ACTIVE[folder] = secrets.token_urlsafe(24)
             DESKTOP[folder] = session
             save(folder, dict(created=int(time.time()*1000), marks=[], surface=surface, native=True))
@@ -337,11 +347,14 @@ class Handler(BaseHTTPRequestHandler):
             with LOCKS[folder]:
                 if media.unfinished(folder).is_file():
                     try:
+                        # The grouping timer can finish after a later frame
+                        # shortcut. Number marks by their press, never arrival.
+                        data = load(folder)
+                        data["marks"].sort(key=lambda m: m["ms"])
                         if session.track and session.track.resizes:
-                            data = load(folder)
                             data["resizes"] = session.track.resizes
                             annotations.limit_overlays(data["marks"], data["resizes"])
-                            save(folder, data)
+                        save(folder, data)
                         media.finalize(folder)
                     except (OSError, ValueError, subprocess.SubprocessError):
                         session.error = "Saving interrupted. Try recovering this recording."
@@ -400,14 +413,17 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(bool(ACTIVE) or CAPTURE_LOCK.locked())
             if path == "desktop":
                 status = native.status()
+                shortcuts = "macos" if sys.platform == "darwin" else "niri" if os.environ.get("NIRI_SOCKET") else None
                 return self.reply({"status": status, "help": native.HELP.get(status),
-                                   "helper": str(WEB / "tab-helper")})
-            match = re.fullmatch(f"({ID})/still/([0-9]{{1,10}})", path)
+                                   "helper": str(WEB / "tab-helper"), "shortcuts": shortcuts})
+            match = re.fullmatch(f"({ID})/(still|changes)/([0-9]{{1,10}})", path)
             if match:
                 folder = ROOT / match[1]
                 if folder in ACTIVE or not is_take(folder) or not media.recording(folder).is_file():
                     return self.reply({}, 404)
-                frame = media.still(media.recording(folder), int(match[2]))
+                if match[2] == "changes":
+                    return self.reply(media.nearby_changes(media.recording(folder), int(match[3])))
+                frame = media.still(media.recording(folder), int(match[3]))
                 if not frame:
                     return self.reply({}, 404)
                 self.send_response(200)
@@ -434,6 +450,9 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(desktop_theme())
             if path == "takes":
                 return self.reply(listing(ROOT))
+            match = re.fullmatch(f"choices(?:/({ID}))?", path)
+            if match:
+                return self.reply(choices(ROOT, match[1]))
             if path == "trash":
                 trash = trash_dir()
                 return self.reply(listing(trash) if trash.exists() else [])
@@ -466,10 +485,12 @@ class Handler(BaseHTTPRequestHandler):
                                check=True, timeout=2, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                 return self.reply({})
             if path in ("desktop/window", "desktop/monitor"):
+                if body not in (b"", b"require-panel"):
+                    raise ValueError
                 status = native.status()
                 if status != "ready":
                     return self.reply({"error": native.HELP[status]}, 503)
-                return self.record_desktop(path.split("/")[1])
+                return self.record_desktop(path.split("/")[1], body == b"require-panel")
             match = re.fullmatch(f"({ID})/desktop/(stop|arm|frame)", path)
             if match:
                 session = DESKTOP.get(ROOT / match[1])
@@ -478,7 +499,7 @@ class Handler(BaseHTTPRequestHandler):
                 if match[2] == "stop":
                     session.stopping = True
                 elif match[2] == "arm":
-                    if not session.panel_ready or not session.panel_send(arm=True):
+                    if not session.arm():
                         return self.reply({}, 409)
                 else:
                     # Serialize all saves and socket writes on the recording thread.

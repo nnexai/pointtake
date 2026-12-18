@@ -30,6 +30,8 @@ The installer pins wheel hashes and downloads only data files from [Ilya Stupako
 
 ## Results on Linux
 
+These comparisons predate the optional Silero voice activity detector. The current installer verifies the small `ggml-silero-v6.2.0.bin` model. When available, Whisper uses it to skip long pauses while preserving speech times. If the detector is unavailable or the local Whisper CLI lacks support, Pointtake can still use Whisper directly. The [walkthrough checks](checks.md) cover the current setup.
+
 Small and turbo are the multilingual whisper.cpp small and large-v3-turbo Q5_0 models. Parakeet is TDT 0.6B v3 INT8 via onnx-asr. All ran with networking disabled. Columns give WER on human-read speech (English 265 words, German 294) and synthetic UI commands (English 81, German 82).
 
 | Engine | English read | German read | English UI | German UI | RTF | Peak RSS (MiB) | Model MB |

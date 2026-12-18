@@ -196,6 +196,30 @@ def select_frame(times, ms):
     return times[max(0, bisect.bisect_right(times, ms) - 1)]
 
 
+def interval_frames(times, start, end):
+    """Include the picture already visible at the beginning of a pause."""
+    left = max(0, bisect.bisect_right(times, start) - 1)
+    right = max(1, bisect.bisect_right(times, end))
+    return times[left:right]
+
+
+NEARBY_MS = 4000
+
+
+def nearby_changes(video, ms):
+    """Find other visible states near the playhead without creating an export."""
+    start = max(0, ms - NEARBY_MS)
+    times = interval_frames(frame_times(video), start, ms + NEARBY_MS)
+    if len(times) < 2:
+        return []
+    current = select_frame(times, ms)
+    changes = scene_times(video, times, limit=4, covered={current})
+    # A previous scene may have started minutes ago. Seek only as far
+    # back as the interval, even when showing that earlier picture.
+    return [dict(ms=max(start, pts), frame_ms=pts, change=changes[pts][1] if changes[pts] else None)
+            for pts in sorted(changes)]
+
+
 def align_resize(marks, viewports, frames):
     """Keep a gesture on the right side of a tab resize.
 
@@ -342,10 +366,35 @@ def still(video, ms):
                "-c:v", "png", "-compression_level", "1", "-f", "image2pipe", "-")
 
 
-def screenshot(video, path, ms, mark=None, *, cursor=None):
+def detail_bounds(width, height, mark):
+    """Include the entire gesture, with enough surrounding UI to read its label."""
+    points = [(mark["x"], mark["y"])]
+    points.extend((x, y) for line in mark.get("strokes", ()) for x, y, _ in line)
+    return crop_bounds(width, height, points)
+
+
+def crop_bounds(width, height, points):
+    def span(values, size, target):
+        first, last = round(min(values) * size), round(max(values) * size)
+        length = min(size, max(min(target, (size + 1) // 2), last - first + 80))
+        return max(0, min((first + last - length) // 2, size - length)), length
+
+    x, w = span([p[0] for p in points], width, 480)
+    y, h = span([p[1] for p in points], height, 270)
+    return x, y, w, h
+
+
+def save_rgb(path, pixels, w, h):
+    subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24",
+                    "-s", f"{w}x{h}", "-i", "pipe:0", "-frames:v", "1", "-q:v", "2", path],
+                   input=pixels, stderr=subprocess.DEVNULL, check=True)
+
+
+def screenshot(video, path, ms, mark=None, *, cursor=None, detail=None, change=None):
     """Seek to a real presentation timestamp. Ink is a separate, optional layer."""
     args = frame_input(video, ms)
-    if not mark and not cursor:
+    crop = None
+    if not mark and not cursor and not detail and not change:
         ffmpeg(*args, "-q:v", "2", path)
     else:
         frame = run("ffmpeg", "-nostdin", "-v", "error", *args, "-vcodec", "ppm",
@@ -354,13 +403,25 @@ def screenshot(video, path, ms, mark=None, *, cursor=None):
         w, h = map(int, dims.split())
         if header != b"P6" or maxval != b"255" or len(rgb) != w*h*3:
             raise ValueError("Invalid picture")
+        if detail or change:
+            if change:
+                reference_ms, corners = change
+                x, y, cw, ch = crop_bounds(w, h, corners)
+                name = path.stem + "-change.jpg"
+                crop = dict(image=name, compared_ms=reference_ms)
+            else:
+                x, y, cw, ch = detail_bounds(w, h, detail)
+                name = "detail.jpg"
+                crop = dict(image=name, mark=detail.get("id"), pointer="id" not in detail)
+            rows = [rgb[(j*w+x)*3:(j*w+x+cw)*3] for j in range(y, y+ch)]
+            save_rgb(path.parent / name, b"".join(rows), cw, ch)
+            crop.update(rect_px=[x, y, cw, ch], frame_size=[w, h])
         pixels = bytearray(rgb)
         annotations.draw(pixels, w, h, [mark] if isinstance(mark, dict) else mark or [], cursor)
-        subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24",
-                        "-s", f"{w}x{h}", "-i", "pipe:0", "-frames:v", "1", "-q:v", "2", path],
-                       input=pixels, stderr=subprocess.DEVNULL, check=True)
+        save_rgb(path, pixels, w, h)
     if not path.is_file():
         raise ValueError("Missing video frame")
+    return crop
 
 
 def link_marks(rows, marks):
@@ -597,17 +658,23 @@ def recognize(folder, requested):
         return speech
 
 
-def distinct_scenes(samples, limit):
+def difference(a, b):
+    # Ignore tiny codec fluctuations. RMS catches a high-contrast change in
+    # a small area (e.g. a brief error toast) lost in the frame-wide mean.
+    changed = [d for x, y in zip(a, b) if (d := abs(x - y)) >= 6]
+    return max(sum(changed) / len(a), (sum(d*d for d in changed) / len(a)) ** .5 / 4)
+
+
+def distinct_scenes(samples, limit, covered=()):
     """Prefer visually different states over many copies of one static page.
 
     Compare tiny RGB pictures. A change of roughly one percent of the page
     can matter (a menu or an error), while minor codec noise usually doesn't.
     """
-    def difference(a, b):
-        return sum(abs(x - y) for x, y in zip(a, b)) / len(a)
-
-    states = []
+    states, anchors = [], []
     for ms, image in samples:
+        if ms in covered:
+            anchors.append((ms, image))
         if not states or difference(states[-1][2], image) >= 1.5:
             states.append([ms, ms, image])
         else:
@@ -619,10 +686,15 @@ def distinct_scenes(samples, limit):
     # and parts of the take we haven't covered, without dropping short views.
     selected = []
     candidates = [list(state) + [float("inf"), float("inf")] for state in states]
+    # A query for one moment already includes before, selected and after
+    # pictures. Look for changes *between* those views, even in a pause.
     pick = candidates[0]
     while len(selected) < limit:
-        start, end, image = pick[:3]
-        selected.append(start + min(250, (end - start) // 2))
+        if anchors:
+            start, image = anchors.pop()
+        else:
+            start, end, image = pick[:3]
+            selected.append(start + min(250, (end - start) // 2))
         remaining = []
         for item in candidates:
             distance = min(item[3], difference(image, item[2]))
@@ -643,36 +715,69 @@ def distinct_scenes(samples, limit):
     return sorted(selected)
 
 
-def scene_times(video, times, limit):
+def changed_region(image, references, width, height):
+    """Compare to the most similar requested frame. A change is never a mark."""
+    at, ref = min(references, key=lambda pair: difference(image, pair[1]))
+    pixels = {i // 3 for i, (x, y) in enumerate(zip(image, ref)) if abs(x - y) >= 38}
+    if len(pixels) < 4:
+        return
+    columns = [i % width for i in pixels]
+    x, y = min(columns) / width, (min(pixels) // width) / height
+    right, bottom = (max(columns) + 1) / width, (max(pixels) // width + 1) / height
+    if (right - x) * (bottom - y) <= .25:
+        return at, [(x, y), (right, bottom)]
+
+
+def scene_times(video, times, limit, covered=()):
     # Bound thumbnail analysis to about 21 MB, even for long recordings.
     # Only use packet-to-image correspondence if the decoder agrees.
-    step = (len(times) + 11999) // 12000
-    size = 32 * 18 * 3
+    width, height = (64, 36) if covered else (32, 18)
+    size = width * height * 3
+    max_samples = 12000 if not covered else 3000
+    step = (len(times) + max_samples - 1) // max_samples
     try:
-        images = run("ffmpeg", "-nostdin", "-v", "error", "-i", video, "-map", "0:v:0",
-                     "-vf", f"select='not(mod(n,{step}))',scale=32:18:flags=area,format=rgb24",
-                     "-fps_mode", "passthrough", "-f", "rawvideo", "-")
+        seek = ["-ss", str(max(0, times[0] - 1) / 1000)] if covered else []
+        stop = ["-frames:v", str(len(times[::step]))] if covered else []
+        images = run("ffmpeg", "-nostdin", "-v", "error", *seek, "-i", video, "-map", "0:v:0",
+                     "-vf", f"select='not(mod(n,{step}))',scale={width}:{height}:flags=area,format=rgb24",
+                     *stop, "-fps_mode", "passthrough",
+                     "-f", "rawvideo", "-")
         if len(images) == len(times[::step]) * size:
-            samples = ((ms, images[i*size:(i+1)*size]) for i, ms in enumerate(times[::step]))
-            return distinct_scenes(samples, limit)
+            samples = {ms: images[i*size:(i+1)*size] for i, ms in enumerate(times[::step])}
+            selected = distinct_scenes(samples.items(), limit, covered)
+            refs = [(ms, samples[ms]) for ms in sorted(covered) if ms in samples]
+            result = {}
+            for at in selected:
+                ms = select_frame(times, at)
+                if ms not in covered:
+                    result[ms] = (changed_region(samples[ms], refs, width, height)
+                                  if refs and ms in samples else None)
+            return result
     except subprocess.CalledProcessError:
         pass  # Older FFmpeg builds may not support -fps_mode.
+    if covered:
+        return {}  # The exact requested frames are still available.
     count = min(limit, max(2, 1 + times[-1] // 5000))
-    return [times[-1] * (i + .5) / count for i in range(count)]
+    return {select_frame(times, times[-1] * (i + .5) / count): None for i in range(count)}
 
 
-def storyboard(video, times, dest, limit=8):
+def storyboard(video, times, dest, limit=8, *, covered=()):
     """Include changes even if nobody marked them or spoke."""
-    if len(times) < 3 or times[-1] < 1000:
+    if len(times) < 2:
         return []
-    chosen = sorted({select_frame(times, ms) for ms in scene_times(video, times, limit)})
+    chosen = scene_times(video, times, limit, covered)
     scenes = []
-    for i, ms in enumerate(chosen, 1):
+    for i, ms in enumerate(sorted(chosen), 1):
         name = f"scene-{i:02}.jpg"
-        ffmpeg(*frame_input(video, ms), "-vf", "scale='min(720,iw)':-2", "-q:v", "3", dest / name)
+        scene = {"frame_ms": ms, "image": name}
+        if covered:
+            if crop := screenshot(video, dest / name, ms, change=chosen[ms]):
+                scene["change"] = crop
+        else:
+            ffmpeg(*frame_input(video, ms), "-vf", "scale='min(720,iw)':-2", "-q:v", "3", dest / name)
         if not (dest / name).is_file():
             raise ValueError("Missing timeline frame")
-        scenes.append({"frame_ms": ms, "image": name})
+        scenes.append(scene)
     return scenes
 
 

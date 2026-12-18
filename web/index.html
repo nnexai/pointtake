@@ -68,6 +68,22 @@
         <label id="desktopOption" hidden><input type="checkbox" id="desktop" checked> Use system capture for windows and screens</label>
         <label id="parkOption" hidden><input type="checkbox" id="park" checked> Move Pointtake aside when the floating bar is ready</label>
         <p id="desktopHelp" hidden></p>
+        <div id="desktopKeys" hidden>
+          <p><strong>Hover and mark</strong></p>
+          <p id="bindingHelp"></p>
+          <div class="path">
+            <code id="bindingCommand"></code>
+            <button id="copyBinding">Copy</button>
+          </div>
+          <div id="direct" hidden>
+            <p><strong>Record without Chrome</strong></p>
+            <p>Run this from a terminal or a shortcut. Stop from the bar to copy the local agent command. Use <code>screen</code> in place of <code>window</code> to share a display.</p>
+            <div class="path">
+              <code id="directCommand">~/.local/bin/pointtake record window --copy --notify</code>
+              <button id="copyDirect">Copy</button>
+            </div>
+          </div>
+        </div>
         <p><strong>Chrome tab extension</strong></p>
         <ol>
           <li>Open <code>chrome://extensions</code> in Chrome and enable Developer mode.</li>
@@ -75,7 +91,7 @@
             <code id="helperPath">~/.local/opt/pointtake/web/tab-helper</code>
             <button id="copyHelper">Copy path</button>
           </div></li>
-          <li>Pin Pointtake. Once you share an HTTPS tab, click the icon in that tab to link it and draw. Link again after navigating to a new page.</li>
+          <li>Pin Pointtake. Share an HTTPS tab, then click the icon in that tab to link it and draw. Link again when you change sites or the ON badge disappears.</li>
         </ol>
       </details>
       <p id="privacy">
@@ -172,8 +188,16 @@
         </details>
       </section>
       <aside>
-        <h2 id="heading">Marks</h2>
+        <div id="markTools">
+          <h2 id="heading">Marks</h2>
+          <button id="findChanges" aria-expanded="false" aria-controls="changes" hidden
+                  title="Look four seconds before and after the playhead for other views">Find changes</button>
+        </div>
         <div id="marks"></div>
+        <div id="changes" hidden>
+          <p id="changeStatus" role="status"></p>
+          <div id="changeList"></div>
+        </div>
         <div id="transcript" hidden>
           <div class="bar">
             <h2 tabindex="-1" id="textTitle">Transcript</h2>

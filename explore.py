@@ -26,6 +26,7 @@ def options():
     record = sub.add_parser("record", help="open the native picker without a browser window")
     record.add_argument("surface", choices=("window", "screen"))
     record.add_argument("--copy", action="store_true", help="copy only the local context command on save")
+    record.add_argument("--notify", action="store_true", help="show desktop feedback when running from a shortcut")
     sub.add_parser("doctor", help="check the installation and desktop without starting capture")
     sub.add_parser("list", help="list saved recordings, newest first")
     for command, help_text in [
@@ -76,6 +77,11 @@ def speech_moments(rows, marks, length):
         yield dict(row, at_ms=min(length, moment))
 
 
+def clip_command(take, start, end, clean):
+    command = f"pointtake clip {take} --from {media.timestamp(start)} --to {media.timestamp(end)}"
+    return command if clean else command + " --annotated"
+
+
 def choose(takes, key):
     if key == "latest" and takes:
         return takes[0]
@@ -85,6 +91,16 @@ def choose(takes, key):
     if len(matches) > 1:
         raise ValueError("Ambiguous recording. Use a longer ID prefix.")
     return matches[0]
+
+
+def focus(ink, cursor, number):
+    """A selected gesture takes priority. Never guess which of two marks was meant."""
+    if number is not None:
+        return next((m for m in ink if m["id"] == number), None)
+    if len(ink) == 1:
+        return ink[0]
+    if not ink and cursor:
+        return {"x": cursor[0], "y": cursor[1]}
 
 
 def extract(video, opts, marks, track, *, nearby=None):
@@ -118,8 +134,11 @@ def extract(video, opts, marks, track, *, nearby=None):
                 ink = [m for m in marks if annotations.active(m, ms)]
                 name = f"frame-{ms:09}.jpg"
                 cursor = annotations.pointer_at(track, ms)
-                media.screenshot(video, dest / name, pts, None if opts.clean else ink,
-                                 cursor=None if opts.clean else cursor)
+                target = focus(ink, cursor, opts.mark) if nearby is not None and ms == opts.at else None
+                detail = media.screenshot(video, dest / name, pts, None if opts.clean else ink,
+                                          cursor=None if opts.clean else cursor, detail=target)
+                if detail:
+                    result["detail"] = detail
                 frames.append(dict(ms=ms, frame_ms=pts, image=name, pointer=cursor,
                                    marks=[m["id"] for m in ink]))
 
@@ -129,6 +148,19 @@ def extract(video, opts, marks, track, *, nearby=None):
                 return "Selected" if ms == opts.at else "Before" if ms < opts.at else "After"
 
             items = [(f["ms"], label(f["ms"]), f["image"]) for f in media.spread(frames, 12)]
+            if nearby is not None:
+                # Speech can follow a fleeting event. Include visually distinct
+                # pictures in this interval that the three stills would miss.
+                window = media.interval_frames(times, nearby["from_ms"], nearby["to_ms"])
+                scenes = media.storyboard(video, window, dest, limit=3,
+                                          covered={f["frame_ms"] for f in frames})
+                if scenes:
+                    result["scenes"] = scenes
+                    for scene in scenes:
+                        items.append((scene["frame_ms"], "Scene", scene["image"]))
+                        if crop := scene.get("change"):
+                            items.append((scene["frame_ms"], "Change detail", crop["image"]))
+                    items.sort(key=lambda t: t[0])
             if sheet := media.contact_sheet(dest, items):
                 result["contact_sheet"] = sheet["image"]
         (dest / "index.json").write_text(json.dumps(result, indent=2))
@@ -149,28 +181,49 @@ def query(root, listing, opts):
         return inspect(folder, take, opts)
 
 
+def cached_report(latest, marks, speech):
+    """A partial export must not hide a mark, even when its transcript survived."""
+    def present(name):
+        path = latest / name
+        return not path.is_symlink() and path.is_file()
+
+    try:
+        if not present("walkthrough.md") or not present("timeline.json"):
+            return
+        data = json.loads((latest / "timeline.json").read_text())
+        if (data["format"] != media.REPORT_VERSION or data["take"] != latest.parent.name
+                or not isinstance(data["marks"], list) or not isinstance(data.get("scenes", []), list)
+                or len(data["marks"]) != len(marks)):
+            return
+        rows = [dict(row, marks=[]) for row in speech["segments"]]
+        expected = [dict(m) for m in marks]
+        media.link_marks(rows, expected)
+        if data["segments"] != rows:
+            return
+        for saved, original in zip(data["marks"], expected):
+            if (type(saved["frame_ms"]) is not int or saved != dict(original, frame_ms=saved["frame_ms"])
+                    or not present(original["image"])):
+                return
+        for i, scene in enumerate(data.get("scenes", []), 1):
+            if scene["image"] != f"scene-{i:02}.jpg" or not present(scene["image"]):
+                return
+        if not marks and (data["overview"]["image"] != "overview.jpg" or not present("overview.jpg")):
+            return
+        if "contact_sheet" in data and (
+                data["contact_sheet"]["image"] != "contact.jpg" or not present("contact.jpg")):
+            return
+        return data
+    except (OSError, ValueError, KeyError, TypeError):
+        return
+
+
 def report(folder, marks, length):
     state = media.saved(folder)
     if state.get("unreadable"):
         raise ValueError("Saved speech is unreadable. Retranscribe it in Pointtake.")
     latest = folder / state["latest"] if state.get("export_current") else None
-    if latest and (latest / "walkthrough.md").is_file() and not (latest / "walkthrough.md").is_symlink():
-        data = json.loads((latest / "timeline.json").read_text())
-        pictures = [*data.get("marks", []), *data.get("scenes", [])]
-        if data.get("overview"):
-            pictures.append(data["overview"])
-        if data.get("contact_sheet"):
-            pictures.append(data["contact_sheet"])
-        complete = (data.get("format") == media.REPORT_VERSION
-                    and data.get("take") == folder.name
-                    and all(re.fullmatch(r"(?:mark-\d+|scene-\d+|overview|contact)[.]jpg", p["image"])
-                            and (latest / p["image"]).is_file() and not (latest / p["image"]).is_symlink()
-                            for p in pictures))
-        if not complete:
-            latest = None
-    else:
-        latest = None
-    if not latest:
+    data = cached_report(latest, marks, state["speech"]) if latest else None
+    if not data:
         latest = media.export(folder, marks, media.engines()["default"])
         data = json.loads((latest / "timeline.json").read_text())
     result = dict(take=folder.name, duration_ms=length, video=str(media.recording(folder)),
@@ -231,11 +284,23 @@ def inspect(folder, take, opts):
                     match["inspect"] = f"pointtake context {folder.name} --at {media.timestamp(match['at_ms'])}"
                 return dict(take=folder.name, matches=matches)
             opts.at = matches[0]["at_ms"]
-        start, opts.end = max(0, opts.at - 4000), min(length, opts.at + 4000)
+            if len(matches[0]["marks"]) == 1:
+                opts.mark = matches[0]["marks"][0]
+        start, opts.end = max(0, opts.at - media.NEARBY_MS), min(length, opts.at + media.NEARBY_MS)
         nearby = dict(at_ms=opts.at, from_ms=start, to_ms=opts.end, engine=speech["engine"],
                       segments=[r for r in rows if r["start_ms"] <= opts.end and start <= r["end_ms"]],
                       marks=[dict(m, id=i) for i, m in enumerate(marks, 1)
                              if start <= m["ms"] <= opts.end or annotations.active(m, start)])
+        # A long gesture or spoken explanation can extend past the stills.
+        # Include the complete event in the suggested video, within the take.
+        finish = [m["ms"] + annotations.stroke_duration(m) + 1000 for m in nearby["marks"]
+                  if annotations.active(m, opts.at)]
+        if opts.find is not None:
+            start = max(0, min(start, matches[0]["start_ms"] - 1000))
+            finish.append(matches[0]["end_ms"] + 1000)
+        end = min(length, max([opts.end, *finish]))
+        if start < end:
+            nearby["clip_command"] = clip_command(folder.name, start, end, opts.clean)
         if opts.find is not None:
             nearby["matches"] = matches
         for i, mark in enumerate(marks, 1):
@@ -252,6 +317,27 @@ def inspect(folder, take, opts):
     return extract(video, opts, marks, track)
 
 
+def start_recording(opts, recorder):
+    if not opts.notify:
+        return recorder(opts)
+    import native
+    import pointer
+
+    try:
+        # A launcher action has no visible terminal for Ctrl+C.
+        pointer.refresh_niri_socket()
+        if not native.has_panel():
+            raise ValueError("Check floating controls with pointtake doctor before using a desktop shortcut.")
+        result = recorder(opts)
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        pointer.notify(str(exc) if isinstance(exc, ValueError) else "Recording failed. Check pointtake doctor.")
+        raise
+    if not result.get("cancelled"):
+        pointer.notify("Saved. Local command copied for your agent." if result.get("copied") else
+                       "Saved. Open Pointtake to review the recording and copy its local command.")
+    return result
+
+
 def main(root, listing, recorder):
     parser = options()
     opts = parser.parse_args()
@@ -260,7 +346,7 @@ def main(root, listing, recorder):
             import native
             result = native.diagnostics()
         else:
-            result = recorder(opts) if opts.command == "record" else query(root, listing, opts)
+            result = start_recording(opts, recorder) if opts.command == "record" else query(root, listing, opts)
         print(json.dumps(result, ensure_ascii=False))
     except BlockingIOError:
         parser.exit(1, "pointtake: Recording in use. Wait for the current operation to finish.\n")

@@ -7,7 +7,7 @@ from tempfile import TemporaryDirectory
 
 from playwright.sync_api import expect, sync_playwright
 
-from browser_checks import copy_app, open_latest, server, wait_for
+from browser_checks import copy_app, h264_encoder, open_latest, server, wait_for
 
 # Returning a different surface from the requested preference models the user
 # switching categories inside Chrome's picker. Never prompt for real devices.
@@ -76,7 +76,7 @@ def check_desktop_window(context, url):
 
 def check_stale_picker(context, url):
     page = context.new_page()
-    state = {"status": "stale", "help": "The portal reports no sources."}
+    state = {"status": "stale", "shortcuts": "niri", "help": "The portal reports no sources."}
     page.route("**/desktop", lambda route: route.fulfill(json=state))
     page.goto(url)
     page.wait_for_selector("#record:enabled")
@@ -90,6 +90,19 @@ def check_stale_picker(context, url):
     expect(page.locator("#repair")).to_be_hidden()
     expect(page.locator("#prepare")).to_contain_text("System capture is ready")
     assert page.evaluate("!capture && !document.getElementById('desktopOption').hidden")
+    page.evaluate("""Object.defineProperty(navigator, 'clipboard', {value: {
+        writeText: async value => { window.copied = value }
+    }})""")
+    page.click("#setup summary")
+    page.click("#copyBinding")
+    assert page.evaluate("window.copied") == 'Mod+Shift+M repeat=false { spawn "sh" "-c" "exec ~/.local/bin/pointtake --mark"; }'
+    page.click("#copyDirect")
+    assert page.evaluate("window.copied") == "~/.local/bin/pointtake record window --copy --notify"
+    page.evaluate("configureCapture({status: 'ready', shortcuts: 'macos'})")
+    page.click("#copyBinding")
+    assert page.evaluate("window.copied") == "~/.local/bin/pointtake --mark"
+    page.set_viewport_size({"width": 320, "height": 640})
+    assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
     page.close()
 
 
@@ -148,6 +161,73 @@ print("stop", flush=True)
             assert page.evaluate("streams.every(stream => !stream.active)")
             page.click("#newTake")
             page.wait_for_selector("#record:enabled")
+
+
+def check_native_movie(root, page):
+    # Exercise the native session protocol all the way to Chrome playback.
+    # Same container and codecs as the Mac worker, without using any device.
+    codec = h264_encoder()
+    if not codec:
+        print("Skipping H.264 playback check. Install an FFmpeg H.264 encoder.")
+        return
+    subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-f", "lavfi", "-i", "color=black:s=320x180:r=15",
+                    "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000",
+                    "-vf", "drawbox=x=96:y=41:w=8:h=8:color=white:t=fill", "-t", "3",
+                    "-c:v", codec, "-c:a", "aac", root / "sample.mp4"], check=True)
+    producer = """
+import json, shutil, sys, time
+from pathlib import Path
+assert sys.argv[-1] == "window"
+shutil.copy(Path(__file__).with_name('sample.mp4'), 'stream.mp4')
+print(json.dumps(dict(started=round(time.time()*1000)-1000, frame=[320,180])), flush=True)
+for ms in (0, 900):
+    print(json.dumps(dict(ms=ms, size=[800,600], cursor=[200,150], rect=[-800,0,800,600],
+                          content=[40,0,240,180,1], level=.65)), flush=True)
+sys.stdin.read()
+"""
+    panel = """
+import json, sys
+opts = json.loads(input())
+assert opts['native']
+print('ready', flush=True)
+for line in sys.stdin:
+    event = json.loads(line)
+    if 'arm' in event:
+        print(json.dumps(dict(output='mac', frame=opts['frame'], at=opts['started']+500,
+                              size=[800,600], x=.25, y=.25)), flush=True)
+    if 'flush' in event:
+        print('flushed', flush=True)
+"""
+    with server(root, panel=panel, desktop=producer) as url:
+        page.goto(url)
+        page.click('[data-surface="window"]')
+        page.wait_for_selector("#drawLive:visible")
+        assert page.is_hidden("#video") and page.evaluate("capture.native && current.native")
+        page.click("#drawLive")
+        page.wait_for_selector("#marks button")
+        page.click("#stop")
+        page.wait_for_selector("#newTake:enabled")
+        assert page.is_hidden("#error")
+        wait_for(page, "video.readyState >= 2 && frameTimes.length > 10")
+        assert page.evaluate("current.video==='take.mp4' && !capture && video.duration>2.9")
+        assert page.evaluate("current.marks") == [dict(ms=500, x=.3125, y=.25)]
+        page.click("#marks button")
+        page.wait_for_selector(".pin")
+        page.wait_for_selector("#playhead:visible")
+        wait_for(page, "video.paused && !video.seeking && video.readyState>=2")
+        assert page.evaluate("""() => {
+            const canvas = document.createElement('canvas');
+            canvas.width = video.videoWidth; canvas.height = video.videoHeight;
+            const c = canvas.getContext('2d');
+            c.drawImage(video, 0, 0);
+            const m = current.marks[0];
+            return c.getImageData(m.x * canvas.width, m.y * canvas.height, 1, 1).data[0] > 210;
+        }""")
+        page.click("#play")
+        wait_for(page, "video.currentTime > .75")
+        page.click("#play")
+        assert not (root / "library/pointer.sock").exists()
+    print("Native H.264/AAC save, projection and replay passed with", codec)
 
 
 def check(root, page):
@@ -314,6 +394,7 @@ def check(root, page):
             assert any(r > 200 and g > 150 and b < 100
                        for r, g, b in (rgb[i:i + 3] for i in range(center - 75, center - 36, 3)))
     check_native_bar(root, page)
+    check_native_movie(root, page)
     assert not errors, errors
 
 

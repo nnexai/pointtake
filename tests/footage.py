@@ -7,6 +7,8 @@ import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+from browser_checks import h264_encoder
+
 SOURCE = Path(__file__).resolve().parents[1]
 
 
@@ -46,7 +48,7 @@ def check(home, mp4):
     name = "take.mp4" if mp4 else "take.webm"
     # A red dialog appears briefly during a static blue page. No mark or
     # narration coincides with the transition. A second page follows later.
-    codec = ("-c:v", "mpeg4", "-c:a", "aac") if mp4 else ("-c:v", "libvpx", "-c:a", "libopus")
+    codec = ("-c:v", h264_encoder() or "mpeg4", "-c:a", "aac") if mp4 else ("-c:v", "libvpx", "-c:a", "libopus")
     ffmpeg("-f", "lavfi", "-i", "color=blue:s=320x180:r=10:d=5",
            "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=2",
            "-vf", "drawbox=x=30:y=30:w=260:h=120:c=red:t=fill:enable='eq(n,13)',"
@@ -74,12 +76,22 @@ def check(home, mp4):
     assert query("transcript", "latest", "--find", "flashed")["segments"] == speech["segments"]
     unmarked = query("context", "latest", "--find", "DIALOG")
     assert unmarked["at_ms"] == 3100 and unmarked["matches"][0]["text"] == "That dialog flashed by."
+    # The speech starts *after* the dialog disappeared. Before, selected
+    # and after all miss it. The nearby visual scan should still find it.
+    assert all(f["frame_ms"] != scene["frame_ms"] for f in unmarked["frames"])
+    assert [s["frame_ms"] for s in unmarked["scenes"]] == [scene["frame_ms"]], unmarked
+    assert "detail" not in unmarked
     refs = query("context", "latest", "--at", "1.40")
     before, during, after = refs["frames"]
     assert before["ms"] == 0 and during["ms"] == 1400 and after["ms"] == 2900
     assert during["frame_ms"] == scene["frame_ms"] and during["pointer"] == [.5, .5]
     assert refs["segments"] == speech["segments"]
     root = Path(refs["directory"])
+    assert refs["detail"]["pointer"] and refs["detail"]["mark"] is None
+    assert refs["detail"]["rect_px"] == [80, 45, 160, 90]
+    crop = ffmpeg("-i", root / refs["detail"]["image"], "-f", "rawvideo", "-pix_fmt", "rgb24", "-")
+    center = (45 * 160 + 80) * 3
+    assert len(crop) == 160 * 90 * 3 and crop[center] > 210 and crop[center+1] < 40
     assert rgb(root / before["image"])(160, 90)[2] > 220
     assert rgb(root / during["image"])(160, 90)[1] > 150  # pointer
     clean = query("frame", "latest", "--at", "00:01.400", "--clean")
@@ -92,6 +104,8 @@ def check(home, mp4):
     (folder / "info.json").write_text(json.dumps(info))
     moment = query("context", "latest", "--mark", "1")
     assert moment["at_ms"] == 2300 and moment["marks"][0]["strokes"] == drawing["strokes"]
+    assert moment["detail"] == dict(image="detail.jpg", rect_px=[40, 0, 240, 90],
+                                    frame_size=[320, 180], mark=1, pointer=False)
     r, g, b = rgb(Path(moment["directory"]) / moment["frames"][1]["image"])(160, 45)
     assert r > 180 and g > 120 and b < 110, (r, g, b)
     clip = query("clip", "latest", "--from", "1.4", "--to", "3.5")
@@ -111,10 +125,46 @@ def check(home, mp4):
     assert rgb(movie, 0)(160, 90)[1] < 60  # plain clip was not modified
     ink_offset = abs(audio_start(rendered) - (audio_start(folder / name) - 1400))
     assert ink_offset < 30, ink_offset
-    print(name, "unmarked dialog, pointer, drawing, speech and clips passed. Audio offsets", offset, ink_offset, "ms")
+    print(name, codec[1], "unmarked dialog, pointer, drawing, speech and clips passed. Audio offsets",
+          offset, ink_offset, "ms")
+
+
+def small_error(home):
+    # A 267 ms toast occupies about half a percent of a 16:9 screen.
+    # The speaker only mentions it after it has disappeared.
+    folder = home / ("e" * 32)
+    folder.mkdir(parents=True)
+    ffmpeg("-f", "lavfi", "-i", "color=white:s=960x540:r=15:d=5",
+           "-f", "lavfi", "-i", "anullsrc=cl=mono:d=5",
+           "-vf", "drawbox=x=822:y=488:w=110:h=26:c=0x842c28:t=fill:enable='between(n,20,23)',"
+                  "select='eq(n,0)+eq(n,20)+eq(n,24)+eq(n,74)'",
+           "-fps_mode", "vfr", "-c:v", "libvpx", "-c:a", "libopus", folder / "take.webm")
+    (folder / "info.json").write_text(json.dumps(dict(created=1234, marks=[], surface="monitor")))
+    speech = dict(segments=[dict(start_ms=3850, end_ms=4350, marks=[], text="What was that error?")],
+                  requested_engine="small", engine="small")
+    (folder / "transcript-1.json").write_text(json.dumps(speech))
+    return folder
+
+
+def check_small_error(home):
+    small_error(home)
+    result = json.loads(run(sys.executable, SOURCE / "pointtake.py", "context", "latest", "--find", "error",
+                            env=dict(os.environ, POINTTAKE_HOME=str(home))))
+    assert not result["marks"] and "detail" not in result
+    scene, = result["scenes"]
+    assert 1300 <= scene["frame_ms"] < 1600
+    change = scene["change"]
+    assert change["compared_ms"] in [f["frame_ms"] for f in result["frames"]]
+    assert change["frame_size"] == [960, 540] and change["rect_px"] == [480, 270, 480, 270]
+    crop = ffmpeg("-i", Path(result["directory"]) / change["image"],
+                  "-f", "rawvideo", "-pix_fmt", "rgb24", "-")
+    i = ((500 - 270) * 480 + 880 - 480) * 3
+    assert len(crop) == 480 * 270 * 3 and crop[i] > 100 and crop[i + 1] < 65
+    print("Unmarked error toast found and cropped before the spoken question")
 
 
 if __name__ == "__main__":
     with TemporaryDirectory() as temp:
+        check_small_error(Path(temp) / "toast")
         for mp4 in (False, True):
             check(Path(temp) / str(mp4), mp4)

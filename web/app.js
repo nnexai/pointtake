@@ -63,12 +63,13 @@ function row(parent, ms, label) {
 }
 
 function countMarks(take) {
-  return take.marks.length + (take.marks.length === 1 ? ' mark' : ' marks');
+  const count = take.mark_count ?? take.marks.length;
+  return count + (count === 1 ? ' mark' : ' marks');
 }
 
 function listMarks() {
   $('marks').replaceChildren();
-  $('heading').textContent = 'Marks' + (current ? ' · ' + current.marks.length : '');
+  if ($('changes').hidden) marksHeading();
   if (!current?.marks.length) {
     $('marks').textContent = capture ? 'Your marks will appear here.' :
       'No marks. Explore the full video using the timeline.';
@@ -82,6 +83,10 @@ function listMarks() {
       reveal($('speech').children[button.dataset.segment], true);
     };
   });
+}
+
+function marksHeading() {
+  $('heading').textContent = 'Marks' + (current ? ' · ' + current.marks.length : '');
 }
 
 // Keep playback in view while following a long take. Scrolling either list
@@ -289,18 +294,38 @@ function fitWindow(replay) {
   }
 }
 
+function populateLibrary(rows, take) {
+  takes = rows;
+  library.replaceChildren(new Option('Saved recordings · ' + rows.length, ''));
+  library.firstChild.disabled = true;
+  for (const t of rows) library.add(new Option(title(t), t.id));
+  library.title = take ? title(take) : 'Saved recordings';
+  library.value = take?.id || '';
+  library.disabled = busy || !rows.length;
+}
+
+// A launcher or terminal can record while the library stays open. Refresh
+// the chooser on return without touching playback, search or unsaved ink.
+async function refreshChoices() {
+  if (busy || capture || document.hidden) return;
+  const previous = takes;
+  const rows = await api('choices').catch(() => null);
+  if (!rows || previous !== takes || busy || capture || document.hidden) return;
+  const active = rows.find(t => t.id === current?.id);
+  if (current && !active) return; // A separate window may have moved this take.
+  if (current?.active && !active.active) return libraryView(current.id);
+  populateLibrary(rows, active);
+}
+window.addEventListener('focus', refreshChoices);
+
 async function libraryView(id) {
   lock(true);
   try {
-    takes = await api('takes');
-    library.replaceChildren(new Option('Saved recordings · ' + takes.length, ''));
-    library.firstChild.disabled = true;
-    for (const t of takes) library.add(new Option(title(t), t.id));
+    const rows = await api(id ? 'choices/' + id : 'choices');
     // Opening the app should never show the previous recording unprompted.
-    const take = takes.find(t => t.id === id);
+    const take = rows.find(t => t.id === id);
     reset(take);
-    library.title = take ? title(take) : 'Saved recordings';
-    library.value = take?.id || '';
+    populateLibrary(rows, take);
     if (!take) {
       fitWindow(false);
       $('status').textContent = 'Ready';
@@ -460,14 +485,20 @@ for (const [id, action] of [['folder', 'folder'], ['original', 'original'], ['op
   };
 }
 
-for (const [button, source] of [['copyPath', 'location'], ['copyHelper', 'helperPath'], ['copyRestart', 'restartCommand']]) {
+for (const [button, source] of [['copyPath', 'location'], ['copyHelper', 'helperPath'], ['copyRestart', 'restartCommand'],
+  ['copyBinding', 'bindingCommand'], ['copyDirect', 'directCommand']]) {
+  const label = $(button).textContent;
+  let reset;
   $(button).onclick = async () => {
     const take = current;
     try {
       await navigator.clipboard.writeText($(source).textContent);
-      if (current === take) $(button).textContent = 'Copied';
+      if (current !== take) return;
+      $(button).textContent = 'Copied';
+      clearTimeout(reset);
+      reset = setTimeout(() => { $(button).textContent = label; }, 2500);
     } catch {
-      error('Could not copy automatically. Select the location to copy it manually.');
+      error('Could not copy automatically. Select the text to copy it manually.');
     }
   };
 }

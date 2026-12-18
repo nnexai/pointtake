@@ -114,13 +114,16 @@ def cast(node):
 
 
 class Session:
-    def __init__(self, folder, surface, send, save, connection):
+    def __init__(self, folder, surface, send, save, connection, *, require_panel=False):
         self.folder, self.surface = folder, surface
         self.emit, self.save, self.connection = send, save, connection
         self.sock = folder.parent / "pointer.sock"
         self.worker = self.panel = self.track = self.source = None
         self.started = self.last_status = self.last_sound = 0
         self.stopping = self.panel_ready = self.cancelled = False
+        self.require_panel = require_panel
+        self.panel_deadline = None
+        self.pipewire = False
         self.error = None
         self.frames = deque()
         self.latest = None
@@ -148,13 +151,25 @@ class Session:
             self.panel = None
             self.panel_ready = False
 
+    def guide(self):
+        if not self.panel_ready:
+            return "offline"
+        if self.pipewire:
+            return "ready" if self.source else "unmatched"
+        return "ready" if self.latest and self.latest["rect"] else "hidden"
+
+    def arm(self):
+        return self.guide() == "ready" and self.panel_send(arm=True)
+
     def begin(self, data):
         if not pointer.valid_frame(data["frame"]):
             raise ValueError
         self.started = data["started"]
         self.track = annotations.Track(self.folder / "pointer.jsonl", data["frame"])
-        if "node" in data:
+        self.pipewire = "node" in data
+        if self.pipewire:
             self.source = cast(data["node"])
+        self.panel_deadline = time.monotonic() + 5
         try:
             self.panel = pointer.PanelProcess(dict(
                 source=self.source, frame=data["frame"], started=self.started,
@@ -187,7 +202,7 @@ class Session:
             if self.panel_ready:
                 self.panel_send(**self.latest)
             if ms - self.last_status >= 250:
-                self.send(dict(elapsed=ms, level=level, quiet=quiet, panel=self.panel_ready))
+                self.send(dict(elapsed=ms, level=level, quiet=quiet, panel=self.panel_ready, guide=self.guide()))
                 self.last_status = ms
 
     def ingest(self):
@@ -236,7 +251,9 @@ class Session:
             self.panel_ready = True
             if self.latest:
                 self.panel_send(**self.latest)
-            self.send(dict(panel=True))
+            if self.guide() == "unmatched":
+                self.panel_send(feedback="Choose a fixed source to draw")
+            self.send(dict(panel=True, guide=self.guide()))
         elif packet == b"stop":
             self.stopping = True
         else:
@@ -271,7 +288,7 @@ class Session:
             self.cancelled = not self.started
             reply = "s"
         elif msg == {"command": "arm"}:
-            reply = "a" if self.panel_ready and self.panel_send(arm=True) else "?"
+            reply = "a" if self.arm() else "?"
         elif (isinstance(msg, dict) and set(msg) in ({"at"}, {"at", "hover"})
               and type(msg.get("at")) in (float, int)):
             reply = self.submit(msg)
@@ -290,6 +307,14 @@ class Session:
                                                stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0,
                                                start_new_session=True)
                 while not self.stopping:
+                    # A shortcut or desktop action may have no terminal or
+                    # recorder window. Never continue an invisible capture if
+                    # its only stop control fails to open or disappears.
+                    if (self.require_panel and self.started and not self.panel_ready and
+                            (not self.panel or time.monotonic() >= self.panel_deadline)):
+                        self.error = "Recording stopped because the floating controls were unavailable. Check the library."
+                        self.stopping = True
+                        break
                     watch = [listener, self.worker.stdout, self.connection]
                     if self.panel:
                         watch.append(self.panel)
@@ -364,7 +389,8 @@ def record(url, options):
     try:
         client.connect()
         client.sock.settimeout(None)
-        client.request("POST", prefix + "desktop/" + surface, b"", {"Origin": origin})
+        body = b"require-panel" if options.notify else b""
+        client.request("POST", prefix + "desktop/" + surface, body, {"Origin": origin})
         with client.getresponse() as response:
             if response.status == 503:
                 raise ValueError(json.load(response)["error"])

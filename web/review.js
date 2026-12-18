@@ -56,6 +56,8 @@ video.addEventListener('seeked', verifyPausedFrame);
 
 function resetReview() {
   clearStill();
+  hideChanges();
+  $('findChanges').hidden = true;
   decoded = undefined;
   if (observer !== undefined) video.cancelVideoFrameCallback(observer);
   observer = undefined;
@@ -179,12 +181,85 @@ async function openReview(take) {
     if (id !== current?.id) return;
     frameTimes = times;
     $('steps').hidden = times.length < 2;
+    $('findChanges').hidden = times.length < 2;
+    verifyPausedFrame();
   } catch {
     // Playback and time-based seeking still work without an index.
   }
 }
 
+// A spoken reaction often follows a fleeting dialog. Search only on
+// request and don't create new files or marks as a side effect of looking.
+const changes = $('changes'), findChanges = $('findChanges');
+let scan;
+
+function hideChanges() {
+  scan = null;
+  changes.hidden = true;
+  $('changeList').replaceChildren();
+  $('marks').hidden = false;
+  marksHeading();
+  findChanges.textContent = 'Find changes';
+  findChanges.setAttribute('aria-expanded', 'false');
+}
+
+function changeButton(take, {ms, frame_ms, change}) {
+  const button = document.createElement('button');
+  const canvas = document.createElement('canvas');
+  button.append(canvas, time(ms));
+  button.title = (change ? 'Changed area' : 'Other view') + ' at ' + time(ms);
+  button.onclick = () => jump(ms);
+  $('changeList').append(button);
+  const image = new Image();
+  image.onerror = () => canvas.remove();
+  image.onload = () => {
+    if (!button.isConnected) return;
+    const w = image.naturalWidth, h = image.naturalHeight;
+    let x = 0, y = 0, width = w, height = h;
+    if (change) {
+      // Show a detail when a small part changed. Clicking always opens
+      // the original frame with its full surroundings.
+      const [[x0, y0], [x1, y1]] = change;
+      width = Math.min(w, Math.max(Math.min(w / 2, 480), w * (x1 - x0) + 80));
+      height = Math.min(h, Math.max(Math.min(h / 2, 270), h * (y1 - y0) + 80));
+      x = Math.max(0, Math.min(w - width, (w * (x0 + x1) - width) / 2));
+      y = Math.max(0, Math.min(h - height, (h * (y0 + y1) - height) / 2));
+    }
+    const scale = Math.min(360 / width, 204 / height);
+    canvas.width = Math.max(1, Math.round(width * scale));
+    canvas.height = Math.max(1, Math.round(height * scale));
+    canvas.getContext('2d').drawImage(image, x, y, width, height, 0, 0, canvas.width, canvas.height);
+  };
+  image.src = base + take.id + '/still/' + frame_ms;
+}
+
+findChanges.onclick = async () => {
+  if (!changes.hidden) return hideChanges();
+  if (capture || !current?.ready || pendingInk) return;
+  video.pause();
+  const at = Math.round(video.currentTime * 1000);
+  const request = scan = {at};
+  const status = $('changeStatus');
+  changes.hidden = false;
+  $('marks').hidden = true;
+  $('heading').textContent = 'Near ' + time(at);
+  status.textContent = 'Looking for changes…';
+  findChanges.textContent = 'Show marks';
+  findChanges.setAttribute('aria-expanded', 'true');
+  try {
+    const frames = await api(current.id + '/changes/' + at);
+    if (request !== scan) return;
+    status.textContent = frames.length ? 'Other views within 4 seconds. Select one to jump there.' :
+      'No distinct views found within 4 seconds. Try stepping through the video.';
+    for (const frame of frames) changeButton(current, frame);
+    changes.scrollTop = 0;
+  } catch {
+    if (request === scan) status.textContent = 'Could not compare frames. You can still step through the video.';
+  }
+};
+
 function updateReview(ms) {
+  if (scan && Math.abs(ms - scan.at) > 4005) hideChanges();
   highlightSpeech(ms);
   scrub.value = Math.round(ms);
   scrub.setAttribute('aria-valuetext', time(ms));
@@ -235,6 +310,7 @@ function endInk() {
   pendingInk = null;
   $('ink').hidden = true;
   $('play').disabled = false;
+  findChanges.disabled = false;
   $('addMark').setAttribute('aria-pressed', 'false');
   $('addMark').textContent = 'Mark or draw';
   if (saved) reviewHint();
@@ -246,6 +322,8 @@ $('addMark').onclick = () => {
   if (busy || capture || !current.ready || video.readyState < 2 || video.seeking) return;
   error();
   video.pause();
+  hideChanges();
+  findChanges.disabled = true;
   $('play').disabled = true;
   const ms = Math.min(+scrub.max, Math.round(video.currentTime * 1000)), take = current;
   const canvas = $('ink');

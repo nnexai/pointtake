@@ -7,6 +7,7 @@ from dataclasses import dataclass
 import pointer
 
 INK_DELAY = 650  # ms after the last stroke, independent of the mark timestamp.
+CLICK_DELAY = 420  # Keep a double-click on the shield through its final release.
 
 
 def event_time(gesture):
@@ -188,7 +189,7 @@ class Controls:
                     if panel.line:
                         panel.lines.append(panel.line)
                         panel.line = None
-                    if not panel.finishing:
+                    if not panel.finishing or (panel.waiting and panel.pair_at is None):
                         panel.clear_delay()
                         panel.finish()
                     if panel.calibrating or (panel.finishing and not panel.rect):
@@ -394,7 +395,7 @@ class Panel:
         self.preparing = bool(target and not self.rect and self.controls.over_source)
         self.guide_top = self.bottom
         self.error = self.flash = self.delay = self.probe = None
-        self.calibrating = self.finishing = self.clicked = False
+        self.calibrating = self.finishing = self.clicked = self.waiting = False
         self.lines = []
         self.line = None
         self.hint_cursor = None
@@ -429,7 +430,13 @@ class Panel:
             self.delay = None
 
     def motion(self, controller, x, y):
+        moved = self.location != (x, y)
         self.location = x, y
+        if moved and self.waiting and self.pair_at is None and self.surface:
+            # The pointer may have left the window during the grouping delay.
+            # Use its next resting place to locate the *original* gesture.
+            self.clear_delay()
+            self.delay = GLib.timeout_add(90, self.finish)
 
     def enter(self, controller, x, y):
         self.motion(controller, x, y)
@@ -468,6 +475,16 @@ class Panel:
                 and not self.controls.pending and not self.controls.feedback)
 
     def begin(self, gesture, x, y):
+        if self.surface and gesture is self.gesture and self.clicked and not self.finishing:
+            # Keep the second press on our layer. Measuring during a button
+            # grab would also hide the pointer from the window cast.
+            self.clear_delay()
+            return
+        if (self.surface and gesture is self.gesture and self.waiting
+                and (gesture.get_current_button() != 1 or self.hit(x, y) == "Cancel")):
+            self.controls.close()
+            self.controls.flushed()
+            return
         if not self.active(gesture):
             return
         self.button = gesture.get_current_button()
@@ -516,6 +533,10 @@ class Panel:
         self.canvas.queue_draw()
 
     def end(self, gesture, dx, dy):
+        if self.surface and gesture is self.gesture and self.clicked and not self.finishing:
+            self.clear_delay()
+            self.delay = GLib.timeout_add(CLICK_DELAY, self.finish)
+            return
         if not self.active(gesture):
             return
         controls = self.controls
@@ -543,7 +564,7 @@ class Panel:
             self.delay = GLib.timeout_add(INK_DELAY, self.finish)
         elif not self.rect:
             self.clicked = True
-            self.delay = GLib.timeout_add(260, self.finish)  # Absorb a double click.
+            self.delay = GLib.timeout_add(CLICK_DELAY, self.finish)
         else:
             self.finish()
 
@@ -557,7 +578,22 @@ class Panel:
         else:
             if self.pair_at is None:
                 self.start_probe()
-            self.delay = GLib.timeout_add(1000, self.missing)
+            self.delay = GLib.timeout_add(180, self.await_pointer)
+        return False
+
+    def await_pointer(self):
+        self.delay = None
+        if not self.surface or self.rect:
+            return False
+        if self.controls.flushing:
+            return self.missing()
+        # Never leave the input region open while waiting. A motion back
+        # over the source is enough, without a second click or a new time.
+        if not self.waiting:
+            self.controls.restart_timer(5500)
+        self.waiting = True
+        self.stop_probe()
+        self.canvas.queue_draw()
         return False
 
     def start_probe(self):
@@ -613,6 +649,7 @@ class Panel:
 
     def commit(self):
         self.clear_delay()
+        self.waiting = False
         controls = self.controls
         try:
             # Bounds known at first press remain valid for that video frame,
@@ -659,6 +696,8 @@ class Panel:
     def guidance(self):
         if not self.target:
             return f"Mark on {self.controls.destination}", "Right-click anywhere to cancel"
+        if self.waiting:
+            return "Move back over the shared window", "Your original gesture is kept · No need to click again"
         detail = "Right-click to cancel · Strokes save together after a short pause"
         return self.error or "Click to mark or drag to draw", detail
 

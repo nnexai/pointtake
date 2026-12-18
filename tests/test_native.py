@@ -108,6 +108,24 @@ class NativeTests(unittest.TestCase):
                                          level=level, quiet=quiet, rect=None))
         self.assertEqual(len(annotations.read_track(self.take)), 1)
 
+    def test_only_offer_a_guide_for_a_visible_verified_source(self):
+        self.begin()
+        self.assertEqual(self.session.guide(), "offline")
+        self.session.panel = Mock()
+        self.session.panel_ready = True
+        self.session.packet(dict(ms=250, size=[800, 600], cursor=None))
+        self.assertEqual(self.events[-1]["guide"], "hidden")
+        self.assertFalse(self.session.arm())
+        self.session.packet(dict(ms=500, size=[800, 600], cursor=None, rect=[-800, 0, 800, 600]))
+        self.assertEqual(self.events[-1]["guide"], "ready")
+        self.assertTrue(self.session.arm())
+        self.session.pipewire = True
+        self.assertEqual(self.session.guide(), "unmatched")
+        self.assertFalse(self.session.arm())
+        self.session.source = [4, 17]
+        self.assertEqual(self.session.guide(), "ready")
+        self.assertTrue(self.session.arm())
+
     def test_disconnect_and_stop_close_the_source_and_shortcut_socket(self):
         # Exercise the actual worker pipes and Unix socket. A child waiting
         # on its stdin must observe EOF even if the initiating app disappears.
@@ -151,3 +169,28 @@ Path('stopped').touch()
                 self.assertFalse(session.sock.exists())
                 self.assertTrue(stopped.is_file())
                 self.assertIsNone(session.error)
+
+    def test_desktop_action_never_continues_after_losing_its_only_controls(self):
+        worker = """
+import json, sys, time
+from pathlib import Path
+print(json.dumps(dict(started=round(time.time()*1000), frame=[640,480])), flush=True)
+sys.stdin.buffer.read()
+Path("stopped").touch()
+"""
+        left, right = socket.socketpair()
+        session = native.Session(self.take, "window", self.events.append, self.marks.append,
+                                 left, require_panel=True)
+        with left, right, patch.object(native, "command", return_value=[sys.executable, "-c", worker]), \
+                patch.object(pointer, "PanelProcess", side_effect=OSError):
+            thread = threading.Thread(target=session.run)
+            thread.start()
+            try:
+                thread.join(3)
+                self.assertFalse(thread.is_alive())
+                self.assertIn("floating controls", session.error)
+                self.assertTrue((self.take / "stopped").is_file())
+                self.assertFalse(session.sock.exists())
+            finally:
+                right.close()
+                thread.join(3)

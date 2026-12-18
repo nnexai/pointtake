@@ -34,8 +34,9 @@ function linkTab(c, track) {
       if (connected && c.linked && !c.stopping) port.postMessage({action: c.failed ? 'failed' : 'saved'});
     });
   };
-  function linked(value) {
-    if (c.linked === value) return;
+  let linkUpdates = Promise.resolve();
+  function linked(value, active = value) {
+    if (c.linked === value && c.tabActive === active) return;
     if (!value) {
       if (draft) save(draft);
       shortcut = null;
@@ -43,17 +44,19 @@ function linkTab(c, track) {
       flush();
     }
     c.linked = value;
+    c.tabActive = active;
+    if (!active) shortcut = null;
     if (!c.stopping) {
-      api(c.take.id + '/link', JSON.stringify(value)).catch(() => {});
+      linkUpdates = linkUpdates.then(() => api(c.take.id + '/link', JSON.stringify(active))).catch(() => {});
       markHint(c);
     }
   }
   c.hover = (at, token) => {
-    if (!c.linked || !connected) return;
+    if (!c.tabActive || !connected) return;
     shortcut = {at, token};
     port.postMessage({action: 'point', at});
   };
-  c.arm = () => { if (c.linked && connected) port.postMessage({action: 'arm'}); };
+  c.arm = () => { if (c.tabActive && connected) port.postMessage({action: 'arm'}); };
   c.flushTab = () => {
     if (!connected || !c.linked) return;
     return new Promise(resolve => {
@@ -86,7 +89,8 @@ function linkTab(c, track) {
       track.addEventListener('capturehandlechange', handle);
       heartbeat = setInterval(handle, 20000);
       flushTimer = setInterval(flush, 500);
-    } else if ('linked' in msg) linked(msg.linked);
+    } else if ('linked' in msg) linked(msg.linked, msg.active);
+    else if (c.linked && 'active' in msg) linked(true, msg.active);
     else if (c.linked) {
       if ('draft' in msg) draft = msg.draft;
       if ('pointer' in msg) append(msg.at, msg.pointer);

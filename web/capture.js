@@ -26,18 +26,31 @@ function saveTime(c) {
 async function showBinding(c) {
   const keys = await api('binding').catch(() => '');
   if (c !== capture || c.stopping) return;
-  $('shortcut').hidden = !keys || !(c.native || c.linked);
+  $('shortcut').hidden = !keys || !(c.native ? c.guide !== 'hidden' : c.tabActive);
   $('shortcut').textContent = keys;
 }
 
 function markHint(c) {
   $('float').hidden = c.panel !== false || !window.documentPictureInPicture;
-  $('drawLive').hidden = !c.linked;
-  $('shortcut').hidden = !c.linked || !$('shortcut').textContent;
-  $('shieldHint').textContent = c.linked ? 'Hover and use the mark shortcut, or choose Mark or draw.' :
+  $('drawLive').hidden = !c.tabActive;
+  $('shortcut').hidden = !c.tabActive || !$('shortcut').textContent;
+  $('shieldHint').textContent = c.tabActive ? 'Hover and use the mark shortcut, or choose Mark or draw.' :
+    c.linked ? 'Return to the shared tab to mark or draw. Recording continues.' :
     c.tab ? 'Click the Pointtake extension in the shared tab to mark or draw there.' :
     'Chrome is recording the full video. In-place drawing on windows and screens needs system capture.';
   $('hint').textContent = 'Save frame keeps the current picture with the narration.';
+}
+
+function desktopHint(c, guide) {
+  c.guide = guide;
+  $('drawLive').hidden = guide !== 'ready';
+  $('shortcut').hidden = guide === 'hidden' || !$('shortcut').textContent;
+  $('shieldHint').textContent = {
+    ready: 'Hover and use the shortcut to mark a point. Choose Mark to click or draw directly on your share.',
+    hidden: 'Bring the shared window back into view to mark or draw.',
+    unmatched: 'Drawing needs a fixed window or display. Hover shortcuts and Save frame are still available.',
+    offline: 'Floating controls unavailable. Use the hover shortcut, Save frame or Stop & save here.'
+  }[guide];
 }
 
 async function* messages(response) {
@@ -243,14 +256,14 @@ async function desktopRecord(c, surface) {
         $('float').hidden = true;
         $('stage').classList.add('covered');
         $('shield').hidden = false;
-        $('shieldHint').textContent = 'Hover and use the shortcut to mark a point. Choose Mark to click or draw directly on your share.';
+        $('shieldHint').textContent = 'Starting floating controls…';
         $('status').textContent = 'Recording · Mic';
         $('hint').textContent = 'Save frame keeps the current picture with the narration.';
         showBinding(c);
       }
+      if (event.guide && event.guide !== c.guide) desktopHint(c, event.guide);
       if ('panel' in event && c.panel !== event.panel) {
         c.panel = event.panel;
-        $('drawLive').hidden = !c.panel;
         if (c.panel) {
           syncPanelTheme();
           if (c.park) moveAside(c);
@@ -394,10 +407,20 @@ window.addEventListener('pagehide', () => {
   // Make any surviving chunks recoverable without restarting the server.
   if (c.take) navigator.sendBeacon(base + c.take.id + '/release', c.take.owner);
 });
-function configureCapture({status, helper, help}) {
+function configureCapture({status, helper, help, shortcuts}) {
   if (helper) $('helperPath').textContent = helper;
   const ready = status === 'ready';
   $('desktopOption').hidden = !ready;
+  $('desktopKeys').hidden = !shortcuts;
+  $('direct').hidden = !ready;
+  if (shortcuts) {
+    const mac = shortcuts === 'macos';
+    $('bindingHelp').textContent = mac ?
+      'In Shortcuts, add Run Shell Script with this command and assign a key. Use --mark-mode for click or draw.' :
+      'Example for the binds block in your niri config. Check for conflicts and run niri validate after editing.';
+    $('bindingCommand').textContent = mac ? '~/.local/bin/pointtake --mark' :
+      'Mod+Shift+M repeat=false { spawn "sh" "-c" "exec ~/.local/bin/pointtake --mark"; }';
+  }
   $('repair').hidden = status !== 'stale';
   $('repairHelp').textContent = help || '';
   $('desktopHelp').hidden = status === 'stale' || (!ready && !help);

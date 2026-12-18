@@ -9,11 +9,57 @@ from tempfile import TemporaryDirectory
 from playwright.sync_api import expect, sync_playwright
 
 from browser_checks import copy_app, files, open_latest, server, wait_for
+from footage import small_error
+
+
+def check_changes(root, page):
+    """Revisit a transient error that vanished before the user spoke."""
+    home = root / "library"
+    take = small_error(home)
+    original = sorted(take.iterdir())
+    with server(root) as url:
+        page.goto(url)
+        page.wait_for_selector("#library:enabled")
+        page.select_option("#library", take.name)
+        page.click("#speech button")
+        wait_for(page, "video.paused && !video.seeking && video.currentTime > 3.8")
+        page.click("#findChanges")
+        expect(page.locator("#changeList button")).to_have_count(1)
+        wait_for(page, "document.querySelector('#changeList canvas')?.width === 360")
+        assert page.evaluate("""() => {
+          const c = document.querySelector('#changeList canvas')
+          const [r, g] = c.getContext('2d').getImageData(300, 172, 1, 1).data
+          return r > 100 && g < 65
+        }""")
+        page.click("#changeList button")
+        wait_for(page, "!video.seeking && video.currentTime > 1.3 && video.currentTime < 1.6")
+        # Force the paused decoder fallback used when Chrome holds the
+        # previous picture. The displayed PNG should contain the same error.
+        page.evaluate("""() => {
+          video.cancelVideoFrameCallback(observer)
+          decoded = -1
+          verifyPausedFrame()
+        }""")
+        page.wait_for_selector("#still:visible")
+        assert page.evaluate("""() => {
+          const ctx = document.createElement('canvas').getContext('2d')
+          ctx.drawImage(still, 880, 500, 1, 1, 0, 0, 1, 1)
+          const [r, g] = ctx.getImageData(0, 0, 1, 1).data
+          return r > 100 && g < 65
+        }""")
+        page.click("#findChanges")
+        expect(page.locator("#marks")).to_contain_text("No marks")
+        page.click("#newTake")
+        page.wait_for_selector("#welcome:visible")
+        assert page.is_hidden("#still") and not page.locator("#changeList button").count()
+        assert sorted(take.iterdir()) == original
+        assert not json.loads((take / "info.json").read_text())["marks"]
 
 
 def check(root, page):
     copy_app(root)
-    (root / "ffprobe").symlink_to(shutil.which("ffprobe"))
+    for tool in ("ffprobe", "ffmpeg"):
+        (root / tool).symlink_to(shutil.which(tool))
     opener = root / ("open" if sys.platform == "darwin" else "xdg-open")
     opener.write_text('#!/bin/sh\necho "${1##*/}" >> "$POINTTAKE_HOME/opened"\n')
     opener.chmod(0o700)
@@ -32,7 +78,11 @@ def check(root, page):
             "created": 1700000000000, "marks": [{"ms": 250}, {"ms": 860}]}))
         subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=s=320x180",
                         "-t", "1", "-c:v", "libvpx", take / "take.webm"], check=True)
-        page.reload()
+        # A take saved with the terminal appears on focus. The chooser
+        # only fetches the actual gesture data for the selected recording.
+        page.evaluate("window.dispatchEvent(new Event('focus'))")
+        page.wait_for_selector("#library:enabled")
+        assert page.evaluate("takes[0].mark_count === 2 && !takes[0].marks && !current")
         open_latest(page)
         # Legacy cues already represent complete frames. Add a new mark at
         # an entirely different moment after trash and restore.
@@ -61,6 +111,11 @@ def check(root, page):
         assert mark["ms"] == 550 and abs(mark["x"] - .5) < .01 and abs(mark["y"] - .5) < .01
         page.locator("#marks button").nth(1).click()
         page.wait_for_selector(".pin")
+        wait_for(page, "video.paused && !video.seeking && video.readyState >= 2")
+        page.evaluate("window.dispatchEvent(new Event('focus'))")
+        wait_for(page, "takes[0].mark_count === 3")
+        assert page.evaluate("current.marks.length===3 && Math.abs(video.currentTime-.55)<.002")
+        expect(page.locator(".pin")).to_be_visible()
         files(page)
         page.click("#original")
         page.wait_for_selector("#newTake:enabled")
@@ -175,6 +230,7 @@ def check(root, page):
         body.to_have_css("background-color", dark, timeout=9000)
         page.emulate_media(color_scheme="light")
         body.to_have_css("background-color", light, timeout=9000)
+    check_changes(root, page)
 
 
 if __name__ == "__main__":
@@ -182,4 +238,4 @@ if __name__ == "__main__":
         browser = pw.chromium.launch(channel="chrome", headless=True)
         check(Path(temp).resolve(), browser.new_context(color_scheme=None).new_page())
         browser.close()
-        print("Library, restart, file actions and theme switching passed")
+        print("Library, restart, file actions, theme switching and finding unmarked changes passed")

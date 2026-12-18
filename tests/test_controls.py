@@ -177,6 +177,58 @@ class ControlTests(unittest.TestCase):
         mark = json.loads(self.send.call_args.args[0])
         self.assertEqual((mark["x"], mark["y"]), (.25, .25))
 
+    def test_second_press_holds_the_shield_until_its_own_release(self):
+        self.session.arm("left")
+        self.click(self.right, 400, 290)
+        first = self.right.at
+        self.right.begin(self.right.gesture, 401, 292)
+        self.assertIsNone(self.right.delay)
+        self.assertFalse(self.right.calibrating)
+        self.right.end(self.right.gesture, 0, 0)
+        controls.GLib.timeout_add.assert_called_with(controls.CLICK_DELAY, self.right.finish)
+        self.calibrate(self.right, 401, 292, [241, 158])
+        event = json.loads(self.send.call_args.args[0])
+        self.assertEqual((event["at"], event["x"], event["y"]), (first, .25, .25))
+        self.send.assert_called_once()
+
+    def test_returning_to_the_window_finishes_the_original_gesture_without_a_click(self):
+        for drag in (0, 100):
+            self.session.arm("left")
+            with patch.object(controls.time, "time", return_value=2):
+                self.click(self.right, 400, 290, dx=drag)
+            self.right.motion(None, 1200, 770)
+            self.right.finish()
+            self.right.await_pointer()
+            self.assertTrue(self.right.waiting)
+            self.assertFalse(self.right.calibrating)
+            self.assertIn("No need to click", self.right.guidance()[1])
+            self.right.surface.get_surface().set_input_region.assert_called_with(None)
+            self.right.motion(None, 650, 540)
+            self.assertEqual(controls.GLib.timeout_add.call_args.args[1], self.right.finish)
+            self.calibrate(self.right, 650, 540, [490, 406])
+            event = json.loads(self.send.call_args.args[0])
+            self.assertEqual((event["at"], event["x"], event["y"]), (2000, .25, .25))
+            self.assertEqual("strokes" in event, bool(drag))
+            self.session.confirm("right", "p")
+            self.session.expire()
+            self.send.reset_mock()
+
+    def test_waiting_for_a_hover_can_be_cancelled_or_stopped_safely(self):
+        for stop in (False, True):
+            self.session.arm("left")
+            self.click(self.right)
+            self.right.finish()
+            self.right.await_pointer()
+            if stop:
+                self.session.flush()
+                self.right.await_pointer()
+                self.send.assert_called_once_with(b"flushed")
+            else:
+                self.click(self.right, button=3)
+                self.send.assert_not_called()
+            self.assertFalse(self.session.armed)
+            self.send.reset_mock()
+
     def test_decorated_window_uses_stream_origin_and_scale_even_when_floating(self):
         layout = self.ipc["Windows"][1]["layout"]
         layout.update(tile_pos_in_workspace_view=[26, 35], window_offset_in_tile=[0, 0])

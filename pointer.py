@@ -156,6 +156,16 @@ def link(take, active):
         panel.send(json.dumps(dict(linked=active)).encode())
 
 
+def tab_saved(take):
+    # Keep acknowledgement outside the recorded page. Losing an optional
+    # panel after the file was written must not fail the save or stop video.
+    if panel := panels.get(take):
+        try:
+            panel.send(b'{"feedback":"Mark saved"}')
+        except (OSError, ValueError):
+            pass
+
+
 class PanelProcess:
     """One line per message on both desktops. No global input or capture hook."""
 
@@ -374,11 +384,12 @@ def mark(path, time_only=False):
 
 def notify(message):
     if sys.platform == "darwin":
-        print(message)
-        return
+        command = ["osascript", "-e", "on run argv", "-e",
+                   'display notification (item 1 of argv) with title "Pointtake"', "-e", "end run", message]
+    else:
+        command = ["notify-send", "-a", "Pointtake", "-t", "3200", "Pointtake", message]
     try:
-        subprocess.run(["notify-send", "-a", "Pointtake", "-t", "3200", "Pointtake", message],
-                       timeout=2, check=True)
+        subprocess.run(command, timeout=2, check=True, stdout=subprocess.DEVNULL)
     except (OSError, subprocess.SubprocessError):
         print(message, file=sys.stderr)
 

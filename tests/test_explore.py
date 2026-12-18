@@ -4,11 +4,13 @@ import json
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import annotations
 import explore
 import media
+import native
+import pointer
 import pointtake
 
 
@@ -55,6 +57,28 @@ class ExplorationTests(unittest.TestCase):
                 self.query(*args)
         self.assertFalse(list(self.take.glob("extract-*")))
 
+    def test_shortcut_feedback_never_includes_recording_data(self):
+        opts = explore.options().parse_args(["record", "window", "--copy", "--notify"])
+        start = Mock(return_value=dict(take="sample", copied=True))
+        with patch.object(pointer, "notify") as feedback, patch.object(pointer, "refresh_niri_socket"), \
+                patch.object(native, "has_panel", return_value=False) as panel:
+            with self.assertRaisesRegex(ValueError, "floating controls"):
+                explore.start_recording(opts, start)
+            start.assert_not_called()
+            panel.return_value = True
+            result = explore.start_recording(opts, start)
+            self.assertTrue(result["copied"])
+            self.assertIn("copied", feedback.call_args.args[0])
+            self.assertNotIn("sample", feedback.call_args.args[0])
+            feedback.reset_mock()
+            start.return_value = {"cancelled": True}
+            explore.start_recording(opts, start)
+            feedback.assert_not_called()
+            start.side_effect = OSError("private path")
+            with self.assertRaises(OSError):
+                explore.start_recording(opts, start)
+            self.assertNotIn("private", feedback.call_args.args[0])
+
     def test_no_guessing_recording_ids_or_touching_trash(self):
         sibling = self.root / ("d" + "e" * 31)
         sibling.mkdir()
@@ -82,13 +106,23 @@ class ExplorationTests(unittest.TestCase):
         drawing = self.query("context", "d", "--find", "SIZE Fix")
         self.assertEqual(drawing["at_ms"], 6200)
         self.assertEqual(drawing["matches"][0]["marks"], [3])
+        self.assertEqual(drawing["clip_command"],
+                         f"pointtake clip {self.take.name} --from 00:02.200 --to 00:10.000 --annotated")
         # Two marks near this phrase. Don't invent a preferred one.
         self.assertEqual(self.query("context", "d", "--find", "menu")["at_ms"], 550)
         pointtake.save(self.take, dict(self.info, marks=[]))
         clean = self.query("context", "d", "--find", "fix", "--clean")
         self.assertEqual(clean["at_ms"], 6400)
         self.assertEqual(clean["marks"], [])
+        self.assertFalse(clean["clip_command"].endswith("--annotated"))
         self.assertIsNone(media.screenshot.call_args.args[3])
+
+    def test_suggested_clip_includes_the_remainder_of_a_long_drawing(self):
+        drawing = dict(ms=400, x=.1, y=.1, strokes=[[[.1, .1, 0], [.2, .5, 7200]]])
+        pointtake.save(self.take, dict(self.info, marks=[drawing]))
+        data = self.query("context", "latest", "--mark", "1")
+        self.assertEqual(data["clip_command"],
+                         f"pointtake clip {self.take.name} --from 00:00.000 --to 00:08.600 --annotated")
 
     def test_search_disambiguates_without_extracting_unrequested_files(self):
         result = self.query("context", "d", "--find", "THE")
@@ -147,6 +181,18 @@ class ExplorationTests(unittest.TestCase):
             self.query("context", "d")
         self.assertEqual(media.versions(self.take), (1, 0))
 
+    def test_incomplete_cached_report_is_rebuilt_from_the_recording(self):
+        result = self.query("context", "d")
+        for part, damaged in [("marks", []), ("marks", [None]*3), ("scenes", 123),
+                              ("contact_sheet", {"image": "../elsewhere.jpg"})]:
+            path = Path(result["timeline"])
+            path.write_text(json.dumps({**json.loads(path.read_text()), part: damaged}))
+            result = self.query("context", "d")
+            self.assertNotEqual(path, Path(result["timeline"]))
+            self.assertEqual(result["marks"], 3)
+            self.assertEqual(result, self.query("context", "d"))
+            self.assertEqual(json.loads(path.read_text())[part], damaged)
+
     def test_thumbnail_novelty_preserves_short_unmarked_change(self):
         base, flash, settle = [bytes([v] * 90) for v in (240, 26, 142)]
         samples = [(i * 100, flash if 32 <= i < 35 else settle if 80 <= i else base)
@@ -157,6 +203,35 @@ class ExplorationTests(unittest.TestCase):
         self.assertTrue(8000 <= selected[2])
         self.assertEqual(len(media.distinct_scenes(samples, 2)), 2)
         self.assertEqual(len(media.distinct_scenes([(1, base), (1000, base)], 8)), 1)
+        self.assertEqual(media.distinct_scenes(samples, 3, {100, 5200, 8900}), [3300])
+        self.assertEqual(media.distinct_scenes(samples, 3, {0, 3200, 9800}), [])
+
+    def test_details_use_clean_pixels_around_one_known_target(self):
+        target = dict(id=1, x=.99, y=.01)
+        other = dict(id=2, x=.01, y=.95)
+        self.assertEqual(media.detail_bounds(1920, 1080, target), (1440, 0, 480, 270))
+        line = dict(target, strokes=[[[.99, .01, 0], [.05, .96, 450]]])
+        self.assertEqual(media.detail_bounds(1920, 1080, line), (35, 0, 1885, 1080))
+        self.assertIsNone(explore.focus([target, other], [.2, .5], None))
+        self.assertEqual(explore.focus([target, other], [.2, .5], 2), other)
+        self.assertIsNone(explore.focus([target], [.2, .5], 3))
+        self.assertEqual(explore.focus([], [.2, .5], None), dict(x=.2, y=.5))
+
+    def test_notice_a_small_error_without_mistaking_drift_for_a_scene(self):
+        w, h = 64, 36
+        page = bytes([245] * (w * h * 3))
+        drift = bytes([241] * len(page))
+        toast = bytearray(page)
+        for y in (32, 33):
+            start = (y * w + 54) * 3
+            toast[start:start + 24] = bytes([112, 50, 36] * 8)
+        samples = [(100, page), (200, toast), (400, drift)]
+        self.assertEqual(media.distinct_scenes(samples, 3, {100, 400}), [200])
+        at, box = media.changed_region(toast, [(100, page)], w, h)
+        self.assertEqual(at, 100)
+        self.assertEqual(media.crop_bounds(1920, 1080, box), (1440, 810, 480, 270))
+        self.assertIsNone(media.changed_region(drift, [(100, page)], w, h))
+        self.assertIsNone(media.changed_region(bytes(len(page)), [(100, page)], w, h))
 
     def test_contact_sheet_spans_both_the_marked_and_unmarked_timeline(self):
         marks = [dict(id=i, ms=50*i, frame_ms=50*i, x=0, y=0, image=f"mark-{i:03}.jpg")

@@ -9,7 +9,7 @@
   const controller = new AbortController();
   const on = (name, fn) => window.addEventListener(name, fn, {capture: true, signal: controller.signal});
   const history = [];
-  let started = false, ink, layer, clear, sendTimer, pending, justEnded = false;
+  let started = false, ink, layer, clear, sendTimer, pending, release;
   function show(text) {
     if (!layer) {
       layer = document.createElement('div');
@@ -21,7 +21,7 @@
       layer.showPopover();
     }
     const label = document.createElement('span');
-    label.style.cssText = 'position:absolute;bottom:12px;left:50%;transform:translateX(-50%);' +
+    label.style.cssText = 'position:absolute;top:12px;left:50%;transform:translateX(-50%);' +
       'width:max-content;max-width:90vw;font:600 14px/1.5 system-ui;background:#102b30;' +
       'color:white;padding:8px 14px;border-radius:12px;text-align:center;';
     label.textContent = text;
@@ -42,6 +42,7 @@
   }
   function pointer(event) {
     if (!started || (event && !event.isTrusted)) return;
+    if (ink && event) layer?.shadowRoot.querySelector('span')?.remove();
     const point = event ? [event.clientX / innerWidth, event.clientY / innerHeight] : null;
     const at = event ? inputTime(event) : Date.now();
     pending = {at, pointer: point?.every(p => p >= 0 && p <= 1) ? point : null, viewport: viewport()};
@@ -59,11 +60,6 @@
     hide();
   }
   function submit(mark) {
-    // A click is dispatched after pointerup, even if its target disappeared.
-    if (ink) {
-      justEnded = true;
-      setTimeout(() => { justEnded = false; }, 350);
-    }
     mark.viewport = ink ? drawingSize : viewport();
     ink = null;
     hide();
@@ -79,19 +75,13 @@
     const canvas = document.createElement('canvas');
     canvas.style.cssText = 'position:absolute;inset:0;width:100%;height:100%;pointer-events:auto;' +
       'cursor:crosshair;touch-action:none;box-shadow:inset 0 0 0 2px #ffca28;';
-    for (const type of ['pointerdown', 'pointerup', 'pointermove', 'contextmenu']) {
-      canvas.addEventListener(type, event => event.stopPropagation());
-    }
-    // Let the target stay visible and stationary underneath the entire stroke.
-    canvas.addEventListener('pointermove', () => hint.remove(), {once: true});
-    canvas.addEventListener('pointerdown', () => hint.remove(), {once: true});
     canvas.addEventListener('wheel', event => event.preventDefault(), {passive: false});
     layer.shadowRoot.prepend(canvas);
     drawingSize = viewport();
     canvas.width = innerWidth * devicePixelRatio;
     canvas.height = innerHeight * devicePixelRatio;
     ink = collectInk(canvas, () => ({w: innerWidth, h: innerHeight, left: 0, top: 0}),
-      submit, cancel, draft => port.postMessage({draft: {...draft, viewport: drawingSize}}));
+      submit, cancel, draft => port.postMessage({draft: {...draft, viewport: drawingSize}}), true);
   }
   port.onMessage.addListener(msg => {
     if (msg.handle) {
@@ -103,9 +93,16 @@
       }
     } else if (msg.action === 'start') {
       started = true;
-      for (const type of ['click', 'dblclick', 'auxclick', 'mousedown', 'mouseup']) {
+      // A click can follow pointerup after its canvas is gone. Absorb it
+      // and a double-click in place, without swallowing the next real action
+      // elsewhere in the page or after a drawing's grouping delay.
+      for (const type of ['click', 'dblclick', 'auxclick', 'mousedown', 'mouseup', 'pointerdown', 'pointerup']) {
         on(type, event => {
-          if (ink || justEnded) {
+          if (!event.isTrusted) return;
+          if (ink && type === 'pointerup') release = {x: event.clientX, y: event.clientY, at: event.timeStamp};
+          if (ink && type.startsWith('pointer')) return;
+          if (ink || (release && event.timeStamp - release.at < 350 &&
+              Math.hypot(event.clientX - release.x, event.clientY - release.y) < 5)) {
             event.preventDefault();
             event.stopImmediatePropagation();
           }
@@ -116,16 +113,25 @@
       on('pointerover', e => { if (e.target instanceof HTMLIFrameElement && e.isTrusted) pointer(null); });
       on('pointerout', e => { if (!e.relatedTarget && e.isTrusted) pointer(null); });
       on('blur', () => pointer(null));
+      on('visibilitychange', () => port.postMessage({hidden: document.hidden}));
       on('pagehide', () => { ink?.finish(); pointer(null); });
       on('resize', () => { ink?.finish(); cancel(); pointer(null); });
       on('keydown', e => {
-        if (ink && e.key === 'Escape') {
+        if (ink && e.isTrusted && e.key === 'Escape') {
           e.preventDefault();
           e.stopImmediatePropagation();
           cancel();
         }
       });
-      arm();
+      if (document.hidden) port.postMessage({hidden: true});
+      else if (msg.arm) arm();
+    } else if (msg.action === 'suspend') {
+      // Completed strokes keep their original time even if the user
+      // switches tabs during the grouping delay. Never leave a hidden
+      // tab armed to intercept the first click when they return.
+      ink?.finish();
+      cancel();
+      pointer(null);
     } else if (msg.action === 'flush') {
       ink?.finish();
       sendPointer();
@@ -133,12 +139,16 @@
     } else if (msg.action === 'arm') arm();
     else if (msg.action === 'point') {
       const sample = history.findLast(p => p.at <= msg.at);
-      if (ink || document.hidden) return;
-      if (!sample?.pointer) return show('Move the pointer into the shared page');
+      if (document.hidden || ink?.drawing) return;
+      if (!sample?.pointer) {
+        if (!ink) show('Move over the page, or choose Mark to point inside embedded content');
+        return;
+      }
       const [x, y] = sample.pointer;
+      if (ink) cancel();
       sendPointer();
       port.postMessage({hover: {at: msg.at, x, y, viewport: sample.viewport}});
-    } else if (!ink) show(msg.action === 'saved' ? 'Mark saved' : 'Mark unavailable');
+    } else if (msg.action === 'failed' && !ink) show('Mark unavailable');
   });
   port.onDisconnect.addListener(() => {
     controller.abort();

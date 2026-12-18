@@ -33,11 +33,18 @@ function drawStrokes(canvas, strokes, {w, h, left, top}, elapsed = Infinity) {
   }
 }
 
-function collectInk(canvas, box, submit, cancel, draft) {
+function collectInk(canvas, box, submit, cancel, draft, coverPage = false) {
   const strokes = [];
   let start = 0, pointer = null, timer, rect, total = 0;
   const controller = new AbortController();
-  const on = (name, fn) => canvas.addEventListener(name, fn, {signal: controller.signal});
+  const surface = coverPage ? window : canvas;
+  const on = (name, fn) => surface.addEventListener(name, event => {
+    if (!event.isTrusted) return;
+    // In a shared tab, consume the gesture before document-level handlers
+    // (for example, a menu's outside-click listener) can dismiss the target.
+    if (coverPage) event.stopImmediatePropagation();
+    fn(event);
+  }, {capture: coverPage, signal: controller.signal});
   const xy = event => {
     const bounds = canvas.getBoundingClientRect();
     const x = (event.clientX - bounds.left - rect.left) / rect.w;
@@ -68,7 +75,7 @@ function collectInk(canvas, box, submit, cancel, draft) {
     total++;
   };
   on('pointerdown', event => {
-    if (!event.isTrusted || event.button !== 0 || pointer !== null) return;
+    if (event.button !== 0 || pointer !== null) return;
     if (total >= 4096) return finish();
     rect = box();
     const [x, y] = xy(event);
@@ -102,5 +109,5 @@ function collectInk(canvas, box, submit, cancel, draft) {
   });
   on('contextmenu', event => { event.preventDefault(); abort(); });
   on('pointercancel', abort);
-  return {close, finish};
+  return {close, finish, get drawing() { return strokes.length > 0; }};
 }

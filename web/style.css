@@ -78,13 +78,18 @@ video, #still { position: absolute; width: 100%; height: 100%; object-fit: conta
 .pin b { position: absolute; left: 28px; bottom: 25px; color: #15252a; background: #ffca28; border-radius: 20px; padding: 0 6px; font-size: 14px }
 aside { background: var(--surface); padding: 16px; border: 1px solid var(--edge); border-radius: 14px; max-height: max(440px, 100vh - 154px); overflow: auto; overflow-wrap: anywhere;
   display: flex; flex-direction: column; min-width: 0 }
-#heading { margin-bottom: 8px }
-#marks, #speech { color: var(--muted); font-size: 15px; overflow: auto; overscroll-behavior: contain; scrollbar-width: thin }
-#marks:has(+ #transcript:not([hidden])) { max-height: clamp(130px, 29vh, 360px); flex-shrink: 0 }
+#markTools { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 4px; margin-bottom: 8px }
+#heading { margin: 0 }
+#marks, #speech, #changes { color: var(--muted); font-size: 15px; overflow: auto; overscroll-behavior: contain; scrollbar-width: thin }
+#marks:has(~ #transcript:not([hidden])), #changes:has(~ #transcript:not([hidden])) { max-height: clamp(130px, 29vh, 360px); flex-shrink: 0 }
 #marks button { display: grid; grid-template-columns: auto 1fr; gap: 2px 12px; padding: 9px 8px }
 .excerpt { grid-column: 1 / -1; color: var(--muted); font-size: 13px; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden }
 aside button { display: flex; width: 100%; gap: 12px; padding: 10px; text-align: left; border: none; font-weight: 400 }
 aside button.active { background: light-dark(#fff1b7, #534216); color: var(--ink); opacity: 1 }
+#findChanges { width: auto; padding: 5px 6px; font-size: 13px; font-weight: 600; color: var(--accent) }
+#changeStatus { font-size: 13px; margin: 0 0 6px }
+#changeList button { padding: 6px; align-items: center; font-size: 13px; font-weight: 600 }
+#changeList canvas { width: 52%; aspect-ratio: 16 / 9; background: #101e22; border-radius: 5px; object-fit: contain }
 .time { color: var(--accent); font-weight: 650 }
 #transcript { display: flex; flex-direction: column; min-height: 0; border-top: 1px solid var(--edge); padding-top: 12px; margin-top: 12px }
 #speech button { display: block }

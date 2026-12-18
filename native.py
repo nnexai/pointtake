@@ -14,7 +14,6 @@ import subprocess
 import sys
 import time
 from collections import deque
-from functools import lru_cache
 from pathlib import Path
 
 import annotations
@@ -32,7 +31,6 @@ HELP = {
 }
 
 
-@lru_cache
 def command():
     if sys.platform == "darwin":
         helper = APP / "pointtake-capture"
@@ -42,18 +40,13 @@ def command():
     if not (sys.platform.startswith("linux") and os.environ.get("WAYLAND_DISPLAY")
             and os.environ.get("NIRI_SOCKET") and Path(os.environ["NIRI_SOCKET"]).is_socket()):
         return []
-    cmd = ["/usr/bin/python3", str(APP / "linux_capture.py")]
-    try:
-        if subprocess.run([*cmd, "--check"], timeout=8, stdout=subprocess.DEVNULL,
-                          stderr=subprocess.DEVNULL).returncode == 0:
-            return cmd
-    except (OSError, subprocess.SubprocessError):
-        pass
-    return []
+    return ["/usr/bin/python3", str(APP / "linux_capture.py")]
 
 
 def status():
-    """Probe the desktop at launch, without requesting a stream or microphone."""
+    """Recheck the current desktop without requesting a stream or microphone."""
+    # The server can outlive a compositor restart or dependency installation.
+    pointer.refresh_niri_socket()
     cmd = command()
     if not cmd:
         if sys.platform == "darwin":
@@ -62,12 +55,10 @@ def status():
     if sys.platform == "darwin":
         return "ready"
     try:
-        probe = subprocess.run([*cmd, "--portal"], timeout=6, stdout=subprocess.DEVNULL,
+        probe = subprocess.run([*cmd, "--check"], timeout=8, stdout=subprocess.DEVNULL,
                                stderr=subprocess.DEVNULL)
-        if probe.returncode == 0:
-            return "ready"
-        if probe.returncode == 2:
-            return "stale"
+        # A missing system Python module or GPU library also exits with 1.
+        return {0: "ready", 2: "stale", 3: "portal"}.get(probe.returncode, "niri")
     except (OSError, subprocess.SubprocessError):
         pass
     return "portal"
@@ -89,7 +80,6 @@ def has_panel():
 
 def diagnostics():
     """Local setup check. Never open a picker, recording, mic or browser."""
-    pointer.refresh_niri_socket()
     state = status()
     panel = has_panel()
     result = dict(desktop=state, controls=panel, shortcut=pointer.instructions(),
@@ -336,7 +326,10 @@ class Session:
             listener.bind(str(self.sock))
             try:
                 listener.listen(4)
-                self.worker = subprocess.Popen([*command(), self.surface], cwd=self.folder,
+                helper = command()
+                if not helper:
+                    raise OSError("The desktop is no longer available.")
+                self.worker = subprocess.Popen([*helper, self.surface], cwd=self.folder,
                                                stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0,
                                                start_new_session=True)
                 while not self.stopping:

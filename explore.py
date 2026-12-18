@@ -211,7 +211,11 @@ def cached_report(latest, marks, speech):
                     or not present(original["image"])):
                 return
         for i, scene in enumerate(data.get("scenes", []), 1):
-            if scene["image"] != f"scene-{i:02}.jpg" or not present(scene["image"]):
+            if (type(scene["frame_ms"]) is not int or scene["frame_ms"] < 0
+                    or scene["image"] != f"scene-{i:02}.jpg" or not present(scene["image"])):
+                return
+            if "change" in scene and (scene["change"]["image"] != f"scene-{i:02}-change.jpg"
+                                      or not present(scene["change"]["image"])):
                 return
         if not marks and (data["overview"]["image"] != "overview.jpg" or not present("overview.jpg")):
             return
@@ -239,6 +243,12 @@ def report(folder, marks, length):
                   search=f'pointtake context {folder.name} --find "words"')
     if data.get("contact_sheet"):
         result["contact_sheet"] = str(latest / "contact.jpg")
+    for scene in data.get("scenes", []):
+        if change := scene.get("change"):
+            ms = scene["frame_ms"]
+            result["brief_change"] = dict(frame_ms=ms, image=str(latest / change["image"]),
+                                          inspect=f"pointtake context {folder.name} --at {media.timestamp(ms)}")
+            break
     return result
 
 
@@ -287,7 +297,10 @@ def inspect(folder, take, opts):
                 # Ambiguous searches should be cheap and never silently choose
                 # the wrong occurrence or create hundreds of unwanted files.
                 for match in matches:
-                    match["inspect"] = f"pointtake context {folder.name} --at {media.timestamp(match['at_ms'])}"
+                    # Preserve the selected gesture if several marks overlap.
+                    selector = (f"--mark {match['marks'][0]}" if len(match["marks"]) == 1
+                                else f"--at {media.timestamp(match['at_ms'])}")
+                    match["inspect"] = f"pointtake context {folder.name} {selector}"
                     if opts.clean:
                         match["inspect"] += " --clean"
                 return dict(take=folder.name, matches=matches)

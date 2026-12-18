@@ -148,8 +148,12 @@ def small_error(home):
 
 def check_small_error(home):
     small_error(home)
-    result = json.loads(run(sys.executable, SOURCE / "pointtake.py", "context", "latest", "--find", "error",
-                            env=dict(os.environ, POINTTAKE_HOME=str(home))))
+
+    def context(*args):
+        return json.loads(run(sys.executable, SOURCE / "pointtake.py", "context", "latest", *args,
+                              env=dict(os.environ, POINTTAKE_HOME=str(home))))
+
+    result = context("--find", "error")
     assert not result["marks"] and "detail" not in result
     scene, = result["scenes"]
     assert 1300 <= scene["frame_ms"] < 1600
@@ -160,7 +164,24 @@ def check_small_error(home):
                   "-f", "rawvideo", "-pix_fmt", "rgb24", "-")
     i = ((500 - 270) * 480 + 880 - 480) * 3
     assert len(crop) == 480 * 270 * 3 and crop[i] > 100 and crop[i + 1] < 65
-    print("Unmarked error toast found and cropped before the spoken question")
+    # A full overview also calls out the change, without a search or a mark.
+    report = context()
+    timeline = json.loads(Path(report["timeline"]).read_text())
+    brief, = [s for s in timeline["scenes"] if "change" in s]
+    assert brief["frame_ms"] == scene["frame_ms"]
+    assert brief["change"]["rect_px"] == change["rect_px"]
+    name = brief["change"]["image"]
+    assert report["brief_change"]["frame_ms"] == brief["frame_ms"]
+    assert Path(report["brief_change"]["image"]) == Path(report["timeline"]).parent / name
+    inspect = report["brief_change"]["inspect"].split()
+    assert context(*inspect[-2:])["at_ms"] == brief["frame_ms"]
+    assert name in Path(report["walkthrough"]).read_text()
+    if "contact_sheet" in report:
+        assert name in timeline["contact_sheet"]["items"]
+    assert context() == report
+    (Path(report["timeline"]).parent / name).unlink()
+    assert context()["timeline"] != report["timeline"]
+    print("Unmarked error toast found and cropped in both the moment and the full overview")
 
 
 if __name__ == "__main__":

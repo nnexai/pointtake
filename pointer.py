@@ -409,7 +409,7 @@ def notify(message):
     else:
         command = ["notify-send", "-a", "Pointtake", "-t", "3200", "Pointtake", message]
     try:
-        subprocess.run(command, timeout=2, check=True, stdout=subprocess.DEVNULL)
+        subprocess.run(command, timeout=2, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     except (OSError, subprocess.SubprocessError):
         print(message, file=sys.stderr)
 

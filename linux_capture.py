@@ -319,15 +319,18 @@ def main():
     Gst.init(None)
     if sys.argv[1:] == ["--check"]:
         Pixels()
-        return int(Gst.version()[:2] < (1, 20) or not all(Gst.ElementFactory.find(f) for f in
-                   ("pipewiresrc", "appsink", "appsrc", "pulsesrc", "videoconvertscale",
-                    "audioconvert", "audioresample", "vp8enc", "opusenc", "level", "webmmux")))
-    portal = Portal()
-    if sys.argv[1:] == ["--portal"]:
-        modes, types = portal.capabilities()
+        required = ("pipewiresrc", "appsink", "appsrc", "pulsesrc", "videoconvertscale",
+                    "audioconvert", "audioresample", "vp8enc", "opusenc", "level", "webmmux")
+        if Gst.version()[:2] < (1, 20) or not all(Gst.ElementFactory.find(f) for f in required):
+            return 1
+        try:
+            modes, types = Portal().capabilities()
+        except GLib.Error:
+            return 3
         if modes == types == 0:
             return 2
-        return int(not (modes & 4 and types & 3))
+        return 0 if modes & 4 and types & 3 else 3
+    portal = Portal()
     GLib.io_add_watch(sys.stdin.fileno(), GLib.IO_IN | GLib.IO_HUP, lambda *_: portal.stop())
     try:
         capture(*portal.select(sys.argv[1]), portal)

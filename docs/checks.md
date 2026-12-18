@@ -43,16 +43,20 @@ These four one-minute samples used the same three button names, a moving clock a
 
 | Source and controls | Recording MB/min | Export MB | Mark to speech | Playing overlay to speech | Gesture to exported frame | Replay vs export clock |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Chromium tab, clicks | 0.840 | 0.861 | 14.44 | 20.30 | 77 | 0 |
-| Chromium tab, hover shortcut and clicks | 0.839 | 0.731 | 15.56 | 48.64 | 57 | 0 |
-| niri, GTK app window | 1.331 | 0.784 | 59.69 | 68.12 | 106 | 0 |
-| niri, entire screen | 2.519 | 1.365 | 88.69 | 86.58 | 105 | 0 |
+| Chromium tab, clicks | 0.842 | 0.917 | 15.44 | 16.00 | 56 | 0 |
+| Chromium tab, hover shortcut and clicks | 0.831 | 0.763 | 13.56 | 30.82 | 47 | 0 |
+| niri, GTK app window | 1.331 | 0.784 | 59.69 | 92.05 | 106 | 0 |
+| niri, entire screen | 2.519 | 1.370 | 88.69 | 80.59 | 105 | 0 |
 
 The tab measured 1280 × 720. The two desktop runs used an isolated niri 26.04 session with a virtual display, the system picker, PipeWire, a simulated microphone and synthetic input. The app window measured 900 × 944 and the screen 1440 × 960. Each desktop run repeated a hover shortcut, click, arrow and circle three times. Horizontal error stayed below one pixel on the 1280-wide test pattern. The sample app received no annotation clicks. Stopping cleared the casts and control layers.
 
-Shorter checks on niri covered two virtual displays, changing scale, window shadows, resizing, cancellation, quick double clicks, the terminal launcher and stopping during the drawing delay. With `--notify`, killing or suspending the floating controls while recording caused the recorder to stop and save, including on an idle screen. These checks cover virtual displays. Physical hardware, motion, load and encoder settings can change timing and size. Speech recognition timestamps can be less precise than the waveform measurements.
+Shorter checks on niri covered two virtual displays, changing scale, window shadows, resizing, cancellation, quick double clicks, the terminal launcher and stopping during the drawing delay. The running server also recovered from a stale compositor socket and recorded a hover point, a click and a three-stroke arrow. With `--notify`, killing or suspending the floating controls while recording caused the recorder to stop and save, including on an idle screen.
 
-An additional Chrome check placed a point in the upper-right corner and issued Stop in the same browser task. Before adjusting for the last encoded picture, five of thirteen generated recordings ended 9–14 ms before the point. In a repeat with the adjustment, all thirteen showed the point and its label. A separate generated error lasting 267 ms was detected in replay and in the agent's nearby views even when the speaker reacted later.
+These checks cover virtual displays. Physical hardware, motion, load and encoder settings can change timing and size. Speech recognition timestamps can be less precise than the waveform measurements.
+
+An additional Chrome check placed a point in the upper-right corner and issued Stop in the same browser task. Before adjusting for the last encoded picture, five of thirteen generated recordings ended 9–14 ms before the point. In a repeat with the adjustment, all thirteen showed the point and its label.
+
+A separate generated error lasting 267 ms appeared in replay and in the agent's nearby views even when the speaker reacted later. In five one-minute trials with twenty page states, moving progress bars and a spinner, a 106 × 25 message flashed at different times on a 960 × 540 page. Sampling eight scenes by overall visual difference missed it in all five trials. Reserving one slot for a small region that changed and changed back found it in all five. This is a pixel comparison. Repeated messages, subtle changes and busy backgrounds can still defeat it.
 
 ## Try a real desktop with sample content
 

@@ -6,7 +6,7 @@ import tempfile
 import threading
 import time
 import unittest
-from io import BytesIO
+from io import BytesIO, StringIO
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -35,6 +35,13 @@ class PointerTests(unittest.TestCase):
                 with patch.object(pointer, "mark", side_effect=exc):
                     self.assertEqual(pointer.main(), 1)
                     self.assertIn(message, feedback.call_args.args[0])
+
+    def test_missing_notification_service_reports_only_the_result(self):
+        with patch.object(pointer.subprocess, "run", side_effect=OSError) as run, \
+                patch.object(pointer.sys, "stderr", new_callable=StringIO) as error:
+            pointer.notify("Saved.")
+            self.assertEqual(error.getvalue(), "Saved.\n")
+            self.assertEqual(run.call_args.kwargs["stderr"], pointer.subprocess.DEVNULL)
 
     def test_scaled_fullscreen_and_floating(self):
         self.assertEqual(pointer.window_bounds(WINDOW, OUTPUT, [1728, 1080]),

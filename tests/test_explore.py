@@ -144,7 +144,8 @@ class ExplorationTests(unittest.TestCase):
     def test_search_disambiguates_without_extracting_unrequested_files(self):
         result = self.query("context", "d", "--find", "THE")
         self.assertEqual([x["at_ms"] for x in result["matches"]], [550, 6200])
-        self.assertIn(" --at 00:06.200", result["matches"][1]["inspect"])
+        self.assertIn(" --at 00:00.550", result["matches"][0]["inspect"])
+        self.assertIn(" --mark 3", result["matches"][1]["inspect"])
         clean = self.query("context", "d", "--find", "the", "--clean")
         self.assertTrue(all(m["inspect"].endswith(" --clean") for m in clean["matches"]))
         self.assertEqual(self.query("context", "d", "--find", "missing")["matches"], [])
@@ -210,6 +211,13 @@ class ExplorationTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "unreadable"):
             self.query("context", "d")
         self.assertEqual(media.versions(self.take), (1, 0))
+
+    def test_midpoint_includes_time_spent_on_a_static_last_picture(self):
+        pointtake.save(self.take, dict(self.info, marks=[]))
+        media.frame_times.return_value = [0, 1000, 3000]
+        result = self.query("context", "d")
+        timeline = json.loads(Path(result["timeline"]).read_text())
+        self.assertEqual(timeline["overview"]["frame_ms"], 3000)
 
     def test_incomplete_cached_report_is_rebuilt_from_the_recording(self):
         result = self.query("context", "d")
@@ -323,6 +331,12 @@ class ExplorationTests(unittest.TestCase):
         # The same candidate goes to replay and the agent's moment request.
         with patch.object(media, "run", return_value=b"".join(samples.values())):
             found = media.scene_times("sample", list(samples), 3, {t for t, _ in refs})
+            # Keep the opening picture and the brief change in a full report,
+            # even if a larger animation would consume the available slots.
+            self.assertEqual(media.scene_times("sample", list(samples), 2),
+                             {0: None, at: (900, box)})
+            self.assertEqual(media.scene_times("sample", list(samples), 1), {at: (900, box)})
+            self.assertFalse(media.scene_times("sample", list(samples), 0))
         self.assertEqual(found[at], (compared, box))
         self.assertLessEqual(len(found), 3)
 
@@ -338,6 +352,11 @@ class ExplorationTests(unittest.TestCase):
         self.assertIn((50, "Mark 1", "mark-001.jpg"), sheet)
         self.assertEqual(sheet[-1], (1000, "Mark 20", "mark-020.jpg"))
         self.assertEqual(media.highlights([], scenes)[-1][0], 375)
+        scenes[1]["change"] = {"image": "scene-02-change.jpg"}
+        sheet = media.highlights(marks, scenes)
+        self.assertEqual(len(sheet), 12)
+        self.assertIn((50, "Brief change", "scene-02-change.jpg"), sheet)
+        self.assertIn((50, "Mark 1", "mark-001.jpg"), sheet)
 
     def test_resize_limits_ink_to_correct_layout_but_preserves_speech_time(self):
         sizes = [(0, 900, 600), (1, 900, 600), (2, 600, 900), (6, 800, 600)]

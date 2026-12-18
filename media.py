@@ -484,7 +484,7 @@ def link_marks(rows, marks):
                         mark.setdefault("segments", [index + 1]).append(i + 1)
 
 
-REPORT_VERSION = 3
+REPORT_VERSION = 4
 
 
 def mark_label(mark):
@@ -505,8 +505,11 @@ def highlights(marks, scenes):
     # Reserve room for screen changes that the speaker didn't mark.
     seen = {m["frame_ms"] for m in marks}
     other = [s for s in scenes if s["frame_ms"] not in seen]
-    chosen = spread(marks, 12 - min(4, len(other)))
-    items = [(m["ms"], mark_label(m), m["image"]) for m in chosen]
+    # The full timeline can have one brief change. Keep the readable crop
+    # even if sampling skips its scene or there is a mark on that picture.
+    items = [(s["frame_ms"], "Brief change", s["change"]["image"]) for s in scenes if "change" in s]
+    chosen = spread(marks, 12 - min(4, len(other) + len(items)))
+    items.extend((m["ms"], mark_label(m), m["image"]) for m in chosen)
     items.extend((s["frame_ms"], "Scene", s["image"]) for s in spread(other, 12 - len(items)))
     return sorted(items)
 
@@ -569,6 +572,10 @@ def write_report(dest, rows, marks, overview, engine="small", requested="small",
         lines += [f"[Open the timestamped contact sheet]({sheet['image']})", ""]
     if scenes:
         lines += [" · ".join(f"[{timestamp(s['frame_ms'])}]({s['image']})" for s in scenes), ""]
+        for scene in scenes:
+            if change := scene.get("change"):
+                lines += [f"[Brief change at {timestamp(scene['frame_ms'])}]({change['image']}) "
+                          f"· [Full frame]({scene['image']})", ""]
     lines += ["## Speech", ""]
     if not rows:
         lines += ["No speech detected."]
@@ -803,16 +810,23 @@ def brief_change(samples, references, width, height):
     for (begin, end), pixels in sorted(regions.items(), key=lambda item: -len(item[1])):
         if box := region_box(pixels, width, height):
             ms = times[(begin + end - 1) // 2]
-            at, _ = min(references, key=lambda pair: difference(samples[ms], pair[1]))
+            # With no requested stills, compare to the last picture before
+            # the change. The rest of the page may have changed since then.
+            at = times[begin - 1]
+            if references:
+                at, _ = min(references, key=lambda pair: difference(samples[ms], pair[1]))
             return ms, (at, box)
 
 
 def scene_times(video, times, limit, covered=()):
     # Bound thumbnail analysis to about 21 MB, even for long recordings.
-    # Only use packet-to-image correspondence if the decoder agrees.
-    width, height = (64, 36) if covered else (32, 18)
+    # Preserve small details on shorter takes, favor temporal resolution
+    # on long takes. Only pair timestamps when the decoder agrees.
+    if limit <= 0 or not times:
+        return {}
+    width, height = (64, 36) if covered or len(times) <= 6000 else (32, 18)
     size = width * height * 3
-    max_samples = 12000 if not covered else 3000
+    max_samples = 20_736_000 // size
     step = (len(times) + max_samples - 1) // max_samples
     try:
         seek = ["-ss", str(max(0, times[0] - 1) / 1000)] if covered else []
@@ -825,9 +839,11 @@ def scene_times(video, times, limit, covered=()):
             samples = {ms: images[i*size:(i+1)*size] for i, ms in enumerate(times[::step])}
             refs = [(ms, samples[ms]) for ms in sorted(covered) if ms in samples]
             result = {}
-            # Reserve at most one slot in a short inspection for a transient.
-            if refs and (brief := brief_change(samples, refs, width, height)):
+            # Even a busy walkthrough should keep a fleeting unmarked toast.
+            if brief := brief_change(samples, refs, width, height):
                 result[brief[0]] = brief[1]
+                if not covered and limit > 1:
+                    result[times[0]] = None
             selected = distinct_scenes(samples.items(), limit - len(result), set(covered) | result.keys())
             for at in selected:
                 ms = select_frame(times, at)
@@ -852,7 +868,7 @@ def storyboard(video, times, dest, limit=8, *, covered=()):
     for i, ms in enumerate(sorted(chosen), 1):
         name = f"scene-{i:02}.jpg"
         scene = {"frame_ms": ms, "image": name}
-        if covered:
+        if covered or chosen[ms]:
             if crop := screenshot(video, dest / name, ms, change=chosen[ms]):
                 scene["change"] = crop
         else:
@@ -883,7 +899,7 @@ def export(folder, marks, requested):
             mark["frame_ms"] = ms
             screenshot(video, dest / mark["image"], ms, None if mark.get("kind") == "frame" else mark)
         if not marks:
-            ms = select_frame(times, times[-1] // 2)
+            ms = select_frame(times, duration(video) // 2) if len(times) > 1 else times[0]
             overview = {"image": "overview.jpg", "frame_ms": ms}
             screenshot(video, dest / overview["image"], ms, None)
         version, exported = versions(folder)

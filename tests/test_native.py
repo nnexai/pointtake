@@ -1,5 +1,6 @@
 """Desktop protocol checks with generated samples and disposable child processes."""
 import json
+import os
 import socket
 import sys
 import threading
@@ -37,13 +38,30 @@ class NativeTests(unittest.TestCase):
                 patch.object(pointer, "instructions", return_value="key"), \
                 patch.object(pointer, "refresh_niri_socket"), \
                 patch.object(native.subprocess, "run") as run:
-            for result, name in [(0, "ready"), (1, "portal"), (2, "stale")]:
+            for result, name in [(0, "ready"), (1, "niri"), (2, "stale"), (3, "portal")]:
                 run.return_value.returncode = result
                 report = native.diagnostics()
                 self.assertEqual(report["desktop"], name)
                 self.assertEqual(report["shortcut"], "key")
                 self.assertEqual("help" in report, result != 0)
-                self.assertEqual(run.call_args.args[0], ["fake", "--portal"])
+                self.assertEqual(run.call_args.args[0], ["fake", "--check"])
+
+    def test_running_server_can_recheck_a_restarted_desktop(self):
+        display = "w"
+        old = str(self.root / "niri.w.1.sock")
+        new = str(self.root / "niri.w.2.sock")
+        with patch.dict(os.environ, XDG_RUNTIME_DIR=str(self.root), WAYLAND_DISPLAY=display, NIRI_SOCKET=old), \
+                patch.object(native.sys, "platform", "linux"), \
+                patch.object(native.subprocess, "run") as probe, socket.socket(socket.AF_UNIX) as ipc:
+            self.assertEqual(native.status(), "niri")
+            probe.assert_not_called()
+            ipc.bind(new)
+            probe.return_value.returncode = 1
+            self.assertEqual(native.status(), "niri")
+            self.assertEqual(os.environ["NIRI_SOCKET"], new)
+            probe.return_value.returncode = 0
+            self.assertEqual(native.status(), "ready")
+            self.assertEqual(probe.call_count, 2)
 
     def test_exact_pipewire_node_only(self):
         cast = dict(pw_node_id=9, stream_id=2, is_dynamic_target=False, is_active=True,

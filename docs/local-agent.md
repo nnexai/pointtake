@@ -22,10 +22,13 @@ All commands write JSON to standard output. Use the ID from the copied command f
 | --- | --- |
 | `walkthrough` | Read the timestamped Markdown. Each spoken segment links to nearby points, drawings and selected frames. |
 | `contact_sheet` | Scan a single image with timestamps. Includes selected marks and changes elsewhere in the recording when available. |
+| `brief_change` | When present, check the close-up at `image` and use `inspect` to see the surrounding video frames and narration. |
 | `timeline` | Read the JSON for exact times, positions, strokes, pointer samples, mark numbers, segment numbers and image names. Resolve file names relative to this JSON file. |
 | `video` | The complete original recording with microphone audio. Native macOS uses MP4. Linux and Chrome use WebM. |
 
-Even with no marks, the export includes a midpoint image and looks for different views in the video. The visual timeline samples up to eight scenes. A repeated or very short state can be missed. The contact sheet needs two or more images and an FFmpeg build with the `drawtext` filter. Individual pictures work without it.
+Even with no marks, the export includes a midpoint image and looks for different views in the video. The visual timeline samples up to eight scenes. If a small region changes briefly and then changes back, the walkthrough can include a **Brief change** close-up. Look for `scenes[].change` in the timeline. This can catch a message that vanished before the speaker reacted. It can also pick up incidental motion or miss a change, especially in a long recording.
+
+The contact sheet needs two or more images and an FFmpeg build with the `drawtext` filter. Individual pictures work without it.
 
 ## Follow one observation
 

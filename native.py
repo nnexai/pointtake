@@ -106,9 +106,15 @@ def diagnostics():
 def cast(node):
     """Match the portal node to its compositor cast, never a title or focus guess."""
     try:
-        casts, = pointer.niri("Casts")
-        matching = [c for c in casts if c.get("pw_node_id") == node]
-        return pointer.target(matching)
+        # The first PipeWire buffer and publication of the node over IPC
+        # can race. Retry only an absent node, never an ambiguous match.
+        for delay in (0, .04, .08):
+            if delay:
+                time.sleep(delay)
+            casts, = pointer.niri("Casts")
+            matching = [c for c in casts if c.get("pw_node_id") == node]
+            if matching:
+                return pointer.target(matching)
     except (OSError, KeyError, TypeError, ValueError):
         return None
 
@@ -123,6 +129,7 @@ class Session:
         self.stopping = self.panel_ready = self.cancelled = False
         self.require_panel = require_panel
         self.panel_deadline = None
+        self.next_ping = 0
         self.pipewire = False
         self.error = None
         self.frames = deque()
@@ -136,20 +143,23 @@ class Session:
             self.stopping = True
 
     def panel_send(self, **packet):
-        if self.panel:
+        panel = self.panel
+        if panel:
             try:
-                self.panel.send(json.dumps(packet).encode())
+                panel.send(json.dumps(packet).encode())
                 return True
             except OSError:
-                self.close_panel()
+                if self.panel is panel:
+                    self.close_panel()
         return False
 
     def close_panel(self):
-        if self.panel:
+        panel = self.panel
+        if panel:
             pointer.panels.pop(self.folder.name, None)
-            self.panel.close()
             self.panel = None
             self.panel_ready = False
+            panel.close()
 
     def guide(self):
         if not self.panel_ready:
@@ -247,8 +257,11 @@ class Session:
             self.close_panel()
         elif packet == b"flushed":
             return True
+        elif packet == b"pong" and self.panel_ready:
+            self.panel_deadline = time.monotonic() + 5
         elif packet == b"ready":
             self.panel_ready = True
+            self.panel_deadline = time.monotonic() + 5
             if self.latest:
                 self.panel_send(**self.latest)
             if self.guide() == "unmatched":
@@ -261,6 +274,20 @@ class Session:
             name = data.pop("output")
             data.pop("frame")
             self.panel_send(output=name, reply=self.submit(data))
+
+    def controls_available(self):
+        # A shortcut may have no terminal or recorder window. Check its
+        # only stop control even when the pointer and picture are still.
+        if not self.require_panel or not self.started:
+            return True
+        now = time.monotonic()
+        if not self.panel or now >= self.panel_deadline:
+            self.close_panel()
+            return False
+        if self.panel_ready and now >= self.next_ping:
+            self.next_ping = now + 1.5
+            return self.panel_send(ping=True)
+        return True
 
     def flush_panel(self):
         # A stop can race the short grouping timer after mouse-up. Keep the
@@ -307,11 +334,7 @@ class Session:
                                                stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0,
                                                start_new_session=True)
                 while not self.stopping:
-                    # A shortcut or desktop action may have no terminal or
-                    # recorder window. Never continue an invisible capture if
-                    # its only stop control fails to open or disappears.
-                    if (self.require_panel and self.started and not self.panel_ready and
-                            (not self.panel or time.monotonic() >= self.panel_deadline)):
+                    if not self.controls_available():
                         self.error = "Recording stopped because the floating controls were unavailable. Check the library."
                         self.stopping = True
                         break

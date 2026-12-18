@@ -3,7 +3,52 @@
 let cursorTrack = [], frameTimes = [], sampler, pendingInk;
 const scrub = $('scrub');
 const still = $('still');
+const layers = $('layers');
+let lastLayer = 'all';
 let observer, decoded, verifyTimer;
+
+function updateLayers() {
+  const marks = current.marks.some(m => m.x !== undefined);
+  const pointer = cursorTrack.some(p => p.length === 3);
+  layers.hidden = !marks && !pointer;
+  layers.options[0].text = marks && pointer ? 'All overlays' : marks ? 'With marks' : 'With pointer';
+  layers.options[1].hidden = !marks || !pointer;
+}
+
+function showAnnotations() {
+  if (layers.value === 'original') {
+    layers.value = lastLayer;
+    layers.onchange();
+  }
+}
+
+layers.onchange = () => {
+  if (layers.value !== 'original') lastLayer = layers.value;
+  $('overlay').hidden = layers.value === 'original';
+  refresh();
+};
+
+const player = $('player');
+const expand = $('expand');
+expand.hidden = !document.fullscreenEnabled;
+expand.onclick = async () => {
+  if (capture || pendingInk || !current?.ready) return;
+  try {
+    if (document.fullscreenElement === player) await document.exitFullscreen();
+    else await player.requestFullscreen();
+  } catch {
+    error('This window cannot open full screen.');
+  }
+};
+document.addEventListener('fullscreenchange', () => {
+  const full = document.fullscreenElement === player;
+  const label = full ? 'Exit full screen' : 'Full screen';
+  expand.setAttribute('aria-label', label);
+  expand.title = label + ' (F)';
+  expand.querySelector('path').setAttribute('d', full ? 'M10 4v6H4m16 0h-6V4m0 16v-6h6M4 14h6v6' :
+    'M4 10V4h6m4 0h6v6m0 4v6h-6m-4 0H4v-6');
+  refresh();
+});
 
 function clearStill() {
   clearTimeout(verifyTimer);
@@ -55,6 +100,9 @@ video.addEventListener('seeking', clearStill);
 video.addEventListener('seeked', verifyPausedFrame);
 
 function resetReview() {
+  if (document.fullscreenElement === player) document.exitFullscreen().catch(() => {});
+  lastLayer = layers.value = 'all';
+  $('overlay').hidden = false;
   clearStill();
   hideChanges();
   $('findChanges').hidden = true;
@@ -62,7 +110,7 @@ function resetReview() {
   if (observer !== undefined) video.cancelVideoFrameCallback(observer);
   observer = undefined;
   video.onloadedmetadata = null;
-  $('review').hidden = $('playhead').hidden = $('trackOption').hidden = true;
+  $('review').hidden = $('playhead').hidden = layers.hidden = true;
   $('ticks').replaceChildren();
   $('thumbnails').replaceChildren();
   cursorTrack = [];
@@ -77,6 +125,7 @@ function resetReview() {
 }
 
 function markTicks() {
+  updateLayers();
   $('ticks').replaceChildren();
   for (const mark of current.marks) {
     const tick = document.createElement('i');
@@ -116,7 +165,15 @@ $('nextFrame').onclick = () => stepFrame(1);
 window.addEventListener('keydown', event => {
   if (capture || pendingInk || !current?.ready || document.querySelector('dialog[open]') ||
       event.ctrlKey || event.altKey || event.metaKey || event.target.matches('input, select, textarea')) return;
-  if (event.key === ',' || event.key === '.') {
+  if (event.repeat && ['f', 'o'].includes(event.key)) return;
+  if (event.key === 'f' && !expand.hidden) {
+    event.preventDefault();
+    expand.click();
+  } else if (event.key === 'o' && !layers.hidden) {
+    event.preventDefault();
+    layers.value = layers.value === 'original' ? lastLayer : 'original';
+    layers.onchange();
+  } else if (event.key === ',' || event.key === '.') {
     event.preventDefault();
     stepFrame(event.key === ',' ? -1 : 1);
   } else if (event.key === ' ' && !event.target.closest('button, summary')) {
@@ -173,7 +230,7 @@ async function openReview(take) {
   if (take.pointer) api(id + '/pointer').then(samples => {
     if (id !== current?.id) return;
     cursorTrack = samples;
-    $('trackOption').hidden = !samples.some(p => p.length === 3);
+    updateLayers();
     refresh();
   }).catch(() => error('The pointer track is unavailable. Video and marks are intact.'));
   try {
@@ -263,10 +320,10 @@ function updateReview(ms) {
   highlightSpeech(ms);
   scrub.value = Math.round(ms);
   scrub.setAttribute('aria-valuetext', time(ms));
-  $('moment').textContent = time(ms) + ' / ' + time(+scrub.max);
+  $('moment').textContent = time(selectedMark?.ms ?? Math.round(ms), 3) + ' / ' + time(+scrub.max, 3);
   const dot = $('playhead');
   dot.hidden = true;
-  if (!$('showTrack').checked || pendingInk || !cursorTrack.length) return;
+  if (layers.value !== 'all' || pendingInk || !cursorTrack.length) return;
   const pos = cursorTrack[indexAt(cursorTrack, ms, p => p[0])];
   if (pos?.length !== 3) return;
   const {w, h, left, top} = picture(video);
@@ -284,7 +341,8 @@ async function copyCommand(moment) {
   // sees, while an ordinary seek continues to mean everything at that time.
   const number = selectedMark ? take.marks.indexOf(selectedMark) + 1 : 0;
   const selection = number ? ' --mark ' + number : ' --at ' + seconds;
-  const command = 'pointtake context ' + take.id + (moment ? selection : '');
+  const clean = layers.value === 'original' ? ' --clean' : '';
+  const command = 'pointtake context ' + take.id + (moment ? selection + clean : '');
   const status = $('handoff');
   clearTimeout(copyTimer);
   try {
@@ -307,14 +365,13 @@ $('agent').onclick = () => copyCommand(false);
 $('copyMoment').onclick = () => copyCommand(true);
 
 scrub.oninput = () => { jump(+scrub.value); };
-$('showTrack').onchange = refresh;
 
 function endInk() {
   if (!pendingInk) return;
   pendingInk.close();
   pendingInk = null;
   $('ink').hidden = true;
-  $('play').disabled = false;
+  $('play').disabled = layers.disabled = expand.disabled = false;
   findChanges.disabled = false;
   $('addMark').setAttribute('aria-pressed', 'false');
   $('addMark').textContent = 'Mark or draw';
@@ -327,9 +384,10 @@ $('addMark').onclick = () => {
   if (busy || capture || !current.ready || video.readyState < 2 || video.seeking) return;
   error();
   video.pause();
+  showAnnotations();
   hideChanges();
   findChanges.disabled = true;
-  $('play').disabled = true;
+  $('play').disabled = layers.disabled = expand.disabled = true;
   const ms = Math.min(+scrub.max, Math.round(video.currentTime * 1000)), take = current;
   const canvas = $('ink');
   canvas.hidden = false;

@@ -833,7 +833,10 @@ def main():
                 end = buffer.index(b"\n")
                 update = json.loads(buffer[:end])
                 del buffer[:end + 1]
-                if "theme" in update:
+                if "ping" in update:
+                    if controls.panels:
+                        send(b"pong")
+                elif "theme" in update:
                     controls.theme(update["theme"] == "light")
                 elif "linked" in update:
                     controls.linked = update["linked"]

@@ -147,6 +147,27 @@ def check(root, page):
         wait_for(page, "video.paused && !video.seeking && video.currentTime === .25")
         page.click("#copyMoment")
         assert page.evaluate("copiedPath") == "pointtake context " + take.name + " --mark 1"
+        # Inspect the underlying label without changing a gesture. A clean
+        # selection and its copy command must agree at the same timestamp.
+        page.locator("#marks button").nth(1).click()
+        expect(page.locator(".pin")).to_be_visible()
+        page.keyboard.press("o")
+        expect(page.locator(".pin")).to_be_hidden()
+        expect(page.locator("#layers")).to_have_value("original")
+        page.click("#copyMoment")
+        assert page.evaluate("copiedPath") == "pointtake context " + take.name + " --mark 2 --clean"
+        page.keyboard.press("o")
+        expect(page.locator(".pin")).to_be_visible()
+        expect(page.locator("#moment")).to_contain_text("00:00.550")
+        if page.evaluate("document.fullscreenEnabled"):
+            page.click("#expand")
+            wait_for(page, "document.fullscreenElement === document.getElementById('player')")
+            assert page.is_visible("#steps") and page.is_hidden("#model")
+            page.keyboard.press("f")
+            wait_for(page, "!document.fullscreenElement")
+            expect(page.locator(".pin")).to_be_visible()
+        page.locator("#marks button").first.click()
+        wait_for(page, "video.paused && !video.seeking && video.currentTime === .25")
         # The decoder can seek a few ms into the frame, never across it.
         page.click("#nextFrame")
         wait_for(page, "!video.seeking && indexAt(frameTimes,video.currentTime*1000)===7")

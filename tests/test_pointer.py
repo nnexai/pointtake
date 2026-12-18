@@ -85,6 +85,23 @@ class PointerTests(unittest.TestCase):
                 pointer.mark("sample")
             client.sendall.assert_not_called()
 
+    def test_a_frozen_panel_cannot_block_a_recording_thread(self):
+        # A helper that never reads commands will eventually fill its pipe.
+        with tempfile.TemporaryDirectory() as tmp, patch.object(pointer.sys, "platform", "darwin"), \
+                patch.object(pointer, "__file__", str(Path(tmp) / "pointer.py")):
+            script = Path(tmp) / "pointtake-mark"
+            script.write_text("#!/usr/bin/env python3\nimport time\ntime.sleep(5)\n")
+            script.chmod(0o700)
+            panel = pointer.PanelProcess({})
+            try:
+                self.assertFalse(os.get_blocking(panel.process.stdin.fileno()))
+                with self.assertRaises(TimeoutError):
+                    panel.send(b"x" * (2 * 1024 * 1024))
+            finally:
+                panel.close()
+            with self.assertRaises(BrokenPipeError):
+                panel.send(b"done")
+
     def test_desktop_pipe_mark_time_and_stop(self):
         # Real pipes with both launch paths. Queue stop in the same write as
         # the last event to catch read-ahead blocking select indefinitely.

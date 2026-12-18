@@ -174,11 +174,16 @@ dialog .bar { padding-bottom: 0; justify-content: flex-end }
   #liveTools .stop::before { display: none }
 }
 
-#desktopOption, #trackOption { display: flex; align-items: center; gap: 7px; color: var(--muted); font-size: 14px; cursor: pointer }
-#desktopOption { margin-top: 16px }
+#desktopOption { display: flex; align-items: center; gap: 7px; color: var(--muted); font-size: 14px; cursor: pointer; margin-top: 16px }
 #desktop { margin: 0; width: 16px; height: 16px }
+#review { container-type: inline-size }
 #review .bar { padding: 10px 0 0; gap: 8px }
-#review button, #speed { font-size: 14px; padding: 6px 9px }
+#viewTools { display: flex; flex-wrap: wrap; align-items: center; gap: inherit }
+#review button, #review select { font-size: 14px; padding: 6px 8px }
+#player:fullscreen { display: flex; flex-direction: column; padding: 10px; background: var(--page); color: var(--ink); color-scheme: dark }
+#player:fullscreen #stage { flex: 1; min-height: 0 }
+#player:fullscreen #model, #player:fullscreen #files, #player:fullscreen #actions { display: none }
+#player:fullscreen #handoff { margin: 8px 0 0 }
 #transport svg { margin: 0 }
 #play svg { fill: currentColor }
 #addMark[aria-pressed=true] { border-color: var(--accent); background: var(--hover) }
@@ -209,3 +214,13 @@ dialog .bar { padding-bottom: 0; justify-content: flex-end }
 #steps { display: flex; gap: 4px }
 #steps svg { margin: 0 }
 #steps button { padding: 6px 8px }
+@container (width < 790px) {
+  #viewTools { flex-basis: 100% }
+  #moment { margin-inline: auto 0 }
+  #copyMoment { margin-left: auto }
+}
+@container (width < 420px) {
+  #review .bar { gap: 5px }
+  #review button, #review select { font-size: 13px; padding-inline: 5px }
+  #moment { font-size: 12px }
+}

@@ -86,6 +86,8 @@ func checkControls() throws {
     sample([-1280, 120, 1280, 720])
     press("Mark")
     precondition(guide.views.count == 3 && !guide.bar.isVisible)
+    guide.receive(["ping": true])
+    precondition(messages.removeFirst() == Data("pong\n".utf8))
     let shield = guide.views[0], retina = guide.views[1]
     precondition(shield.area == nil && guide.views[2].area == nil && retina.area == retina.bounds)
     let help = retina.help.frame

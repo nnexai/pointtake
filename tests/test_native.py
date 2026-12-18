@@ -49,11 +49,14 @@ class NativeTests(unittest.TestCase):
         cast = dict(pw_node_id=9, stream_id=2, is_dynamic_target=False, is_active=True,
                     target={"Window": {"id": 18}}, kind="PipeWire")
         other = dict(cast, pw_node_id=10, stream_id=1, target={"Window": {"id": 12}})
-        with patch.object(pointer, "niri", return_value=[[other, cast]]):
+        with patch.object(pointer, "niri", return_value=[[other, cast]]), patch.object(native.time, "sleep"):
             self.assertEqual(native.cast(9), [2, 18])
             self.assertIsNone(native.cast(11))
-        with patch.object(pointer, "niri", return_value=[[cast, cast]]):
+        with patch.object(pointer, "niri", side_effect=[[[other]], [[other, cast]]]):
+            self.assertEqual(native.cast(9), [2, 18])
+        with patch.object(pointer, "niri", return_value=[[cast, cast]]) as lookup:
             self.assertIsNone(native.cast(9))
+            lookup.assert_called_once_with("Casts")
 
     def test_hover_uses_recorded_frame_at_press_not_delivery(self):
         self.begin()
@@ -169,6 +172,26 @@ Path('stopped').touch()
                 self.assertFalse(session.sock.exists())
                 self.assertTrue(stopped.is_file())
                 self.assertIsNone(session.error)
+
+    def test_background_recording_checks_its_only_stop_control_even_when_idle(self):
+        self.begin()
+        panel = self.session.panel = Mock()
+        self.session.require_panel = True
+        with patch.object(native.time, "monotonic", return_value=100) as clock:
+            panel.read.return_value = b"ready"
+            self.session.panel_event()
+            self.assertTrue(self.session.controls_available())
+            self.assertEqual(json.loads(panel.send.call_args.args[0]), {"ping": True})
+            clock.return_value = 103
+            panel.read.return_value = b"pong"
+            self.session.panel_event()
+            clock.return_value = 106
+            self.assertTrue(self.session.controls_available())
+            clock.return_value = 109
+            self.assertFalse(self.session.controls_available())
+            panel.close.assert_called_once()
+            self.session.require_panel = False
+            self.assertTrue(self.session.controls_available())
 
     def test_desktop_action_never_continues_after_losing_its_only_controls(self):
         worker = """

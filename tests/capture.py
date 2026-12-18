@@ -2,6 +2,7 @@
 import json
 import shutil
 import subprocess
+import time
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -24,11 +25,13 @@ devices.getDisplayMedia = async options => {
   const ctx = canvas.getContext('2d');
   const stream = canvas.captureStream(15);
   const track = stream.getVideoTracks()[0];
+  let step = 0;
   const draw = () => {
     ctx.fillStyle = '#186588';
     ctx.fillRect(0, 0, canvas.width, canvas.height);
     ctx.fillStyle = 'white';
     ctx.fillRect(474, 84, 12, 12);
+    ctx.fillRect(10 + (step++ % 120), 330, 12, 12);
     if (track.readyState === 'live') setTimeout(draw, 50);
   };
   draw();
@@ -43,12 +46,37 @@ devices.getUserMedia = async () => {
   const tone = audio.createOscillator();
   tone.connect(out);
   tone.start();
-  tone.stop(audio.currentTime + 1);
-  tone.onended = () => audio.close();
+  await audio.resume();
+  const cleanup = setInterval(() => {
+    if (out.stream.active) return;
+    clearInterval(cleanup);
+    tone.stop();
+    audio.close();
+  }, 100);
   streams.push(out.stream);
   return out.stream;
 };
 """
+
+
+def stop_shortcut(page, root):
+    # A slow or backgrounded browser may not have encoded a single WebM
+    # chunk after one second. Wait for output from the actual recorder.
+    page.bring_to_front()
+    take = root / "library" / page.evaluate("current.id")
+    saved = take / "stream.part"
+    deadline = time.monotonic() + 10
+    while not saved.exists() or not saved.stat().st_size:
+        if time.monotonic() > deadline:
+            raise AssertionError("The recorder delivered no saved bytes")
+        page.wait_for_timeout(25)
+    page.click("#stop")
+    page.wait_for_selector("#newTake:enabled")
+    if page.inner_text("#status") == "Interrupted":
+        probe = subprocess.run(["ffprobe", "-v", "error", "-show_entries",
+                                "stream=codec_name,codec_type", saved], capture_output=True, text=True)
+        raise AssertionError(f"Interrupted after {saved.stat().st_size} bytes, streams {probe.stdout!r}")
+    expect(page.locator("#status")).to_have_text("Replay")
 
 
 def check_desktop_window(context, url):
@@ -282,9 +310,7 @@ def check(root, page):
         expect(page.locator("#error")).to_contain_text("Another window")
         assert page.evaluate("streams.length === 1 && !capture")
         assert shortcut.evaluate("capture.recorder.state === 'recording'")
-        wait_for(shortcut, "performance.now() - capture.start >= 1200")
-        shortcut.click("#stop")
-        expect(shortcut.locator("#status")).to_have_text("Replay")
+        stop_shortcut(shortcut, root)
         # The next trusted shortcut can come from replay. Don't leave
         # the previous recording, stills or file locations on display.
         shortcut.wait_for_selector("#thumbnails canvas")
@@ -298,9 +324,7 @@ def check(root, page):
         for stale in ("#review", "#still", "#files", "#model", "#transcript", "#agent", "#handoff"):
             assert shortcut.is_hidden(stale), stale
         assert not shortcut.locator("#thumbnails canvas").count()
-        wait_for(shortcut, "performance.now() - capture.start >= 1200")
-        shortcut.click("#stop")
-        expect(shortcut.locator("#status")).to_have_text("Replay")
+        stop_shortcut(shortcut, root)
         shortcut.close()
 
         for source, actual in [("browser", "browser"), ("window", "window"),

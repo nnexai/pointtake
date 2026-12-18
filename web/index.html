@@ -112,7 +112,7 @@
       <span id="asideHelp" role="status" hidden></span>
     </div>
     <div id="workspace" class="layout" hidden>
-      <section>
+      <section id="player">
         <div id="stage">
           <div id="shield" hidden>
             <h2>Recording with narration</h2>
@@ -151,9 +151,18 @@
               <option value="1.5">1.5×</option><option value="2">2×</option>
             </select>
             <span id="moment"></span>
-            <button id="addMark" aria-pressed="false">Mark or draw</button>
-            <label id="trackOption" hidden><input type="checkbox" id="showTrack" checked> Pointer</label>
-            <button id="copyMoment" title="Copy a local command for nearby speech, frames and marks">Copy moment</button>
+            <div id="viewTools">
+              <button id="addMark" aria-pressed="false">Mark or draw</button>
+              <select id="layers" aria-label="Replay overlays" title="Toggle original video (O)" hidden>
+                <option value="all">All overlays</option>
+                <option value="marks">Marks only</option>
+                <option value="original">Original</option>
+              </select>
+              <button id="copyMoment" title="Copy a local command for nearby speech, frames and marks">Copy moment</button>
+              <button id="expand" aria-label="Full screen" title="Full screen (F)">
+                <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M4 10V4h6m4 0h6v6m0 4v6h-6m-4 0H4v-6"/></svg>
+              </button>
+            </div>
           </div>
         </div>
         <div id="model" class="bar" hidden>

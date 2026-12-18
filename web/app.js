@@ -36,10 +36,10 @@ function lock(value) {
   library.disabled = busy || !takes.length;
 }
 
-function time(ms) {
+function time(ms, precision = 1) {
   const seconds = Math.floor(ms / 1000);
   return [Math.floor(seconds / 60), seconds % 60].map(n => String(n).padStart(2, '0')).join(':')
-    + '.' + String(Math.floor(ms / 100) % 10);
+    + '.' + String(Math.floor(ms) % 1000).padStart(3, '0').slice(0, precision);
 }
 
 function jump(ms, mark) {
@@ -47,6 +47,7 @@ function jump(ms, mark) {
   endInk();
   video.pause();
   selectedMark = mark;
+  if (mark?.x !== undefined) showAnnotations();
   video.currentTime = seekTime(ms) / 1000;
 }
 

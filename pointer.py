@@ -181,6 +181,7 @@ class PanelProcess:
         self.process = subprocess.Popen(command, env=env, stdin=subprocess.PIPE,
                                         stdout=subprocess.PIPE, bufsize=0, start_new_session=True)
         try:
+            os.set_blocking(self.process.stdin.fileno(), False)
             self.send(json.dumps(options).encode())
         except OSError:
             self.close()
@@ -192,9 +193,18 @@ class PanelProcess:
     def send(self, packet):
         # Theme and status messages can come from different threads.
         with self.writer:
+            stream = self.process.stdin
+            if stream.closed:
+                raise BrokenPipeError
             data = memoryview(packet + b"\n")
             while data:
-                written = self.process.stdin.write(data)
+                written = stream.write(data)
+                if written is None:
+                    # A stuck overlay must never block Stop or prevent the
+                    # recorder from seeing that its controlling window closed.
+                    if not select.select([], [stream], [], .5)[1]:
+                        raise TimeoutError("Floating controls stopped responding.")
+                    continue
                 if not written:
                     raise BrokenPipeError
                 data = data[written:]
@@ -203,7 +213,8 @@ class PanelProcess:
         return self.process.stdout.readline(262144).rstrip(b"\n")
 
     def close(self):
-        self.process.stdin.close()
+        with self.writer:
+            self.process.stdin.close()
         self.process.stdout.close()
         try:
             self.process.wait(timeout=.5)

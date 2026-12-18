@@ -402,7 +402,9 @@ final class Guide: NSObject {
     }
 
     func receive(_ message: [String: Any]) {
-        if message["arm"] as? Bool == true {
+        if message["ping"] as? Bool == true {
+            if bar.isVisible || !panels.isEmpty { send(Data("pong\n".utf8)) }
+        } else if message["arm"] as? Bool == true {
             arm()
         } else if message["flush"] as? Bool == true {
             flush()

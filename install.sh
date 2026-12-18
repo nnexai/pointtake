@@ -8,7 +8,7 @@ if [ "$os" = Darwin ]; then
 fi
 app="$HOME/.local/opt/pointtake"
 bin="$HOME/.local/bin"
-mkdir -p "$app/web" "$bin"
+mkdir -p "$app/web/tab-helper" "$bin"
 for tool in python3 ffmpeg ffprobe curl; do
     command -v "$tool" >/dev/null || { echo "Install $tool first." >&2; exit 1; }
 done
@@ -29,6 +29,14 @@ PY
 }
 
 if [ "$os" = Darwin ]; then
+    if xcrun --sdk macosx --show-sdk-version | awk -F. '{exit !($1 > 15 || ($1 == 15 && $2 >= 2))}'; then
+        swiftc -O macos/Capture.swift -o "$tmp/pointtake-capture" \
+            -Xlinker -sectcreate -Xlinker __TEXT -Xlinker __info_plist -Xlinker macos/Capture.plist
+        codesign --force --sign - "$tmp/pointtake-capture"
+        install -m 755 "$tmp/pointtake-capture" "$app/"
+    else
+        echo "System capture needs the macOS 15.2 SDK or newer. Chrome capture is available." >&2
+    fi
     swiftc -O macos/Guide.swift macos/main.swift -o "$tmp/pointtake-mark"
     swiftc -O macos/shortcut-key.swift -o "$tmp/pointtake-start-key"
 fi
@@ -55,8 +63,22 @@ else
     verify "$app/$model" "$checksum"
 fi
 
-install -m 644 pointtake.py media.py pointer.py controls.py workspace.py "$app/"
-install -m 644 web/* "$app/web/"
+vad=ggml-silero-v6.2.0.bin
+vad_sha=2aa269b785eeb53a82983a20501ddf7c1d9c48e33ab63a41391ac6c9f7fb6987
+if [ ! -f "$app/$vad" ]; then
+    if curl -fsSL --retry 2 "https://huggingface.co/ggml-org/whisper-vad/resolve/9ffd54a1e1ee413ddf265af9913beaf518d1639b/$vad" -o "$tmp/$vad"; then
+        verify "$tmp/$vad" "$vad_sha"
+        install -m 644 "$tmp/$vad" "$app/"
+    else
+        echo "Speech detector unavailable. Whisper will run without pause detection." >&2
+    fi
+else
+    verify "$app/$vad" "$vad_sha"
+fi
+
+install -m 644 pointtake.py media.py explore.py pointer.py controls.py workspace.py annotations.py native.py linux_capture.py "$app/"
+install -m 644 web/*.js web/*.html web/*.css web/*.svg "$app/web/"
+install -m 644 web/tab-helper/* "$app/web/tab-helper/"
 cat > "$bin/pointtake" <<'LAUNCH'
 #!/bin/sh
 python=python3
@@ -68,7 +90,7 @@ fi
 if [ "${1:-}" = --mark ] || [ "${1:-}" = --mark-time ] ||
    [ "${1:-}" = --mark-mode ] || [ "${1:-}" = --stop-recording ] ||
    [ "${1:-}" = --start-recording ]; then
-    exec "$python" "$HOME/.local/opt/pointtake/pointer.py" "$1"
+    exec "$python" -S "$HOME/.local/opt/pointtake/pointer.py" "$1"
 fi
 exec python3 "$HOME/.local/opt/pointtake/pointtake.py" "$@"
 LAUNCH
@@ -77,6 +99,9 @@ if [ "$os" = Darwin ]; then
     install -m 755 "$tmp/pointtake-mark" "$tmp/pointtake-start-key" "$app/"
     mkdir -p "$HOME/Applications"
     osacompile -o "$HOME/Applications/Pointtake.app" -e 'do shell script "\"$HOME/.local/bin/pointtake\" </dev/null >/dev/null 2>&1 &"'
+    plutil -replace NSMicrophoneUsageDescription -string 'Record your narration during a walkthrough.' \
+        "$HOME/Applications/Pointtake.app/Contents/Info.plist"
+    codesign --force --sign - "$HOME/Applications/Pointtake.app"
     echo "Open Pointtake from ~/Applications or Spotlight."
 elif [ "$os" = Linux ]; then
     mkdir -p "$HOME/.local/share/applications"

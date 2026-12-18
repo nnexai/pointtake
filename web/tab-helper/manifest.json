@@ -1,0 +1,30 @@
+{
+  "manifest_version": 3,
+  "name": "Pointtake",
+  "description": "Point and draw in the exact Chrome tab you share with the local Pointtake recorder.",
+  "version": "1.0",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAxsTH1Jljp5jdoRf9E99O3lWXGAS20FdppR++AzzdBudbGN06KPG3bBzKfW1o1t/jtQhk4iuOmVVJNCXkojSVPiVhWKL+DuEbpKRn36emqkdl2sSjwClbxB/pCMWgRLfV56+QZ7ue6Oh2cXMQWSmkHLKhn1TkEoayf+Vvt3Zh8lG+poo+5kVQCaiiZ8ihThAKYNCyFQqG7NRCGnjd+aykIQJnCd5Iecs6eK8Qp+aUA40VlfqWeDMfWWK4LEDG/dafrSTmUyqQFbqtvg3/adIyEzqk35ivYZgVtUgk4MyEhC13ZSPQHIqx/NJMwRteJho8Dwu2IGbtApPp/5sA+MhXqwIDAQAB",
+  "permissions": [
+    "activeTab",
+    "scripting"
+  ],
+  "action": {
+    "default_title": "Pointtake \u00b7 Annotate the shared tab"
+  },
+  "background": {
+    "service_worker": "background.js"
+  },
+  "externally_connectable": {
+    "matches": [
+      "http://127.0.0.1/*"
+    ]
+  },
+  "commands": {
+    "point": {
+      "description": "Mark the pointer in the linked tab"
+    },
+    "draw": {
+      "description": "Click or draw in the linked tab"
+    }
+  }
+}

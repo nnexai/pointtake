@@ -28,6 +28,7 @@ jobs:
           ./install.sh
           app="$HOME/.local/opt/pointtake"
           test -x "$app/pointtake-mark"
+          "$app/pointtake-capture" --check
           test -x "$app/pointtake-start-key"
           test -x "$HOME/.local/bin/pointtake"
           test -x "$HOME/Applications/Pointtake.app/Contents/MacOS/applet"

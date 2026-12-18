@@ -28,8 +28,11 @@ function error(text = '') {
 function lock(value) {
   busy = value;
   for (const button of sourceButtons) button.disabled = busy;
-  for (const id of ['newTake', 'park', 'whole', 'skip', 'recover', 'transcribe', 'export', 'engine', 'folder',
+  for (const id of ['newTake', 'desktop', 'park', 'addMark', 'recover', 'transcribe', 'export', 'engine', 'folder',
     'original', 'openExport', 'trash', 'remove', 'undo', 'copyPath']) $(id).disabled = busy;
+  for (const row of document.querySelectorAll('#marks button, #speech button')) {
+    row.disabled = !current?.ready || (busy && !processing);
+  }
   library.disabled = busy || !takes.length;
 }
 
@@ -41,8 +44,9 @@ function time(ms) {
 
 function jump(ms) {
   if (capture) return;
+  endInk();
   video.pause();
-  video.currentTime = ms / 1000;
+  video.currentTime = seekTime(ms) / 1000;
 }
 
 function row(parent, ms, label) {
@@ -51,8 +55,8 @@ function row(parent, ms, label) {
   stamp.className = 'time';
   stamp.textContent = time(ms);
   button.append(stamp, label);
-  button.disabled = !current.ready;
-  button.onclick = () => { if (!busy || processing) { cancelPlace(); jump(ms); } };
+  button.disabled = !current.ready || (busy && !processing);
+  button.onclick = () => jump(ms);
   parent.append(button);
   return button;
 }
@@ -61,23 +65,17 @@ function countMarks(take) {
   return take.marks.length + (take.marks.length === 1 ? ' mark' : ' marks');
 }
 
-function needsPlacement(mark) {
-  return mark.x === undefined && mark.kind !== 'frame';
-}
-
 function listMarks() {
   $('marks').replaceChildren();
   $('heading').textContent = 'Marks' + (current ? ' · ' + current.marks.length : '');
   if (!current?.marks.length) {
-    $('marks').textContent = capture ? 'Use Save time to flag a moment and place its mark in replay.' :
+    $('marks').textContent = capture ? 'Hover and press the mark shortcut, or choose Save frame.' :
       'No marks in this recording.';
     return;
   }
   current.marks.forEach((m, i) => {
-    const pending = needsPlacement(m);
-    const label = pending ? (current.ready ? 'Place' : 'Time') : m.kind === 'frame' ? 'Frame' : 'Mark';
-    const button = row($('marks'), m.ms, label + ' ' + (i + 1));
-    if (pending) button.onclick = () => place(i);
+    const label = m.x === undefined ? 'Frame' : m.strokes ? 'Drawing' : 'Mark';
+    row($('marks'), m.ms, label + ' ' + (i + 1));
   });
 }
 
@@ -92,12 +90,13 @@ let lastPins;
 function paint(ms) {
   $('clock').textContent = time(ms);
   lastPins = paintPins(video, $('overlay'), ms, lastPins);
+  if (!capture && current?.ready) updateReview(ms);
 }
 
 function paintPins(player, overlay, ms, previous) {
   const active = [];
   current.marks.forEach((m, i) => {
-    if (ms + 1 >= m.ms && ms < m.ms + 1800) active.push(i);
+    if (ms + 1 >= m.ms && ms < m.ms + 1800 + (m.strokes?.at(-1).at(-1)[2] || 0)) active.push(i);
   });
   const {w, h, left, top} = picture(player);
   const key = [w, h, left, top, ...active].join('/');
@@ -109,6 +108,15 @@ function paintPins(player, overlay, ms, previous) {
   for (const i of active) {
     const m = current.marks[i];
     if (m.x === undefined) continue;
+    if (m.strokes) {
+      const canvas = document.createElement('canvas');
+      canvas.className = 'drawing';
+      canvas.width = player.clientWidth * devicePixelRatio;
+      canvas.height = player.clientHeight * devicePixelRatio;
+      overlay.append(canvas);
+      drawStrokes(canvas, m.strokes, {w, h, left, top});
+      continue;
+    }
     const pin = document.createElement('div');
     pin.className = 'pin';
     pin.style.left = (left + m.x * w) + 'px';
@@ -123,7 +131,7 @@ function paintPins(player, overlay, ms, previous) {
 
 function tick() {
   if (capture?.recorder?.state === 'recording') {
-    paint(performance.now() - capture.start);
+    $('clock').textContent = time(performance.now() - capture.start);
     capture.analyser.getFloatTimeDomainData(capture.samples);
     $('meter').value = Math.max(...capture.samples) * 3;
   } else if (current?.ready && !video.hidden) {
@@ -148,14 +156,15 @@ function showTake(take, live = false) {
   $('newTake').hidden = !take || live;
   $('surface').textContent = surfaceNames[take?.surface] || '';
   library.hidden = $('trash').hidden = live;
-  $('liveTools').hidden = $('togglePreview').hidden = $('meter').hidden = !live;
+  $('liveTools').hidden = $('meter').hidden = !live;
   $('aside').hidden = !live || $('parkOption').hidden;
   $('asideHelp').hidden = $('shortcut').hidden = true;
   listMarks();
 }
 
 function reset(take) {
-  cancelPlace();
+  endInk();
+  resetReview();
   saved = null;
   video.pause();
   video.srcObject = null;
@@ -235,8 +244,9 @@ async function libraryView(id) {
       return;
     }
     $('files').hidden = take.active;
-    $('location').textContent = take.location + (take.ready ? '/take.webm' : '');
+    $('location').textContent = take.location + (take.ready ? '/' + take.video : '');
     $('original').hidden = !take.ready;
+    $('original').lastChild.textContent = 'Open ' + take.video;
     $('size').textContent = (take.size / 1e6).toFixed(2) + ' MB';
     if (!take.ready) {
       $('status').textContent = take.active ? 'In use' : 'Interrupted';
@@ -253,14 +263,14 @@ async function libraryView(id) {
     $('status').textContent = 'Replay';
     video.muted = false;
     video.controls = true;
-    video.src = base + take.id + '/take.webm';
+    video.src = base + take.id + '/' + take.video;
     video.hidden = false;
     const models = await api('engines');
     const select = $('engine');
     const previous = select.value;
     select.replaceChildren(...Object.entries(models.choices).map(([key, label]) => new Option(label, key)));
     select.value = models.choices[previous] ? previous : models.default;
-    await loadSpeech(true);
+    await Promise.all([loadSpeech(true), openReview(take)]);
   } catch {
     error('Cannot load the local library. Relaunch Pointtake.');
   } finally { lock(false); }
@@ -314,92 +324,21 @@ $('copyText').onclick = async () => {
 };
 
 $('engine').onchange = () => {
-  if (!placing) reviewHint();
+  reviewHint();
 };
 
 function reviewHint() {
-  const pending = current.marks.some(needsPlacement);
   const model = engineName[saved?.speech?.engine];
   const selected = engineName[$('engine').value];
-  $('export').hidden = Boolean(saved?.unreadable && !pending);
-  $('export').textContent = pending ? 'Resolve saved times' : current.exported ? 'Export again' : 'Export locally';
-  $('hint').textContent = pending ? 'Resolve saved times by marking a target, keeping the whole frame or skipping the time.' :
-    saved?.unreadable ? 'Retranscribe before exporting.' :
+  $('export').hidden = Boolean(saved?.unreadable);
+  $('export').textContent = current.exported ? 'Export again' : 'Export locally';
+  $('hint').textContent = saved?.unreadable ? 'Retranscribe before exporting.' :
     model && selected !== model ? 'Export uses ' + model + ' text. Retranscribe to use ' + selected + '.' :
-    current.exported && saved?.export_current === false ? 'New transcript saved. Export again to include it in a new folder.' :
+    current.exported && saved?.export_current === false ? 'New changes. Export again for an updated copy.' :
     current.exported ? 'The latest export includes this transcript. Export again creates a new folder.' :
     saved?.speech ? 'Export uses saved text and fresh frames.' :
     'Export includes local transcription and frames.';
 }
-
-let placing = null;
-$('skip').onclick = () => resolveTime('skip');
-$('whole').onclick = () => resolveTime('frame');
-
-async function resolveTime(action, x, y) {
-  if (busy || !placing || placing.take !== current || capture) return;
-  const {take, index, sequential} = placing;
-  const ms = take.marks[index].ms;
-  let next = -1;
-  lock(true);
-  error();
-  try {
-    const updated = await api(take.id + '/' + action, JSON.stringify({index, ms, x, y}));
-    if (current !== take) return;
-    current = updated;
-    library.selectedOptions[0].text = library.title = title(updated);
-    if (placing && sequential) next = updated.marks.findIndex(needsPlacement);
-    if (placing) cancelPlace();
-    else reviewHint();
-    listMarks();
-    lastPins = undefined;
-    refresh();
-  } catch {
-    error('Mark not updated. Reload the recording and try again.');
-  } finally { lock(false); }
-  if (next >= 0) place(next, true);
-}
-
-function cancelPlace() {
-  if (placing === null) return;
-  placing = null;
-  $('whole').hidden = $('skip').hidden = true;
-  video.controls = true;
-  $('stage').classList.remove('live');
-  reviewHint();
-}
-
-function place(index, sequential = false) {
-  if (busy || capture) return;
-  const cancel = placing?.index === index;
-  cancelPlace();
-  if (cancel) return;
-  placing = {take: current, index, sequential};
-  $('whole').hidden = $('skip').hidden = false;
-  $('export').hidden = true;
-  video.controls = false;
-  jump(current.marks[index].ms);
-  $('stage').classList.add('live');
-  $('hint').textContent = 'Click the picture to place mark ' + (index + 1) + '. Press Escape to cancel.';
-}
-
-window.addEventListener('keydown', e => { if (e.key === 'Escape') cancelPlace(); });
-video.onclick = async event => {
-  const c = capture;
-  const {w, h, left, top} = picture(event.currentTarget);
-  const x = (event.offsetX - left) / w, y = (event.offsetY - top) / h;
-  if (!(x >= 0 && x <= 1 && y >= 0 && y <= 1)) return;
-  if (c?.recorder?.state === 'recording') {
-    addMark(c, performance.now() - c.start, x, y);
-  } else if (placing !== null && !busy && video.paused && !video.seeking && video.readyState >= 2) {
-    const ms = current.marks[placing.index].ms;
-    if (Math.abs(video.currentTime - Math.min(ms / 1000, video.duration)) > .005) {
-      error('Frame changed. Cancel and select Place again.');
-      return;
-    }
-    await resolveTime('place', x, y);
-  }
-};
 
 $('newTake').onclick = async () => {
   error();
@@ -414,7 +353,7 @@ for (const [id, action] of [['folder', 'folder'], ['original', 'original'], ['op
     try {
       await api(current.id + '/' + action, '');
     } catch {
-      error('Could not open ' + (id === 'original' ? 'take.webm' : id === 'folder' ? 'the recording folder' : 'the export folder') +
+      error('Could not open ' + (id === 'original' ? current.video : id === 'folder' ? 'the recording folder' : 'the export folder') +
         '. Check the location below and your default apps.');
     } finally { lock(false); }
   };
@@ -500,10 +439,8 @@ $('recover').onclick = async () => {
 
 async function processMedia(action) {
   if (busy || !saved) return;
-  cancelPlace();
+  endInk();
   const exporting = action === 'export';
-  const first = current.marks.findIndex(needsPlacement);
-  if (exporting && first >= 0) return place(first, true);
   error();
   processing = true;
   lock(true);

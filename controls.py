@@ -1,5 +1,4 @@
 """Non-focusing niri Mark control. Only the recorder owns the other socket end."""
-import base64
 import json
 import sys
 import time
@@ -7,26 +6,14 @@ from dataclasses import dataclass
 
 import pointer
 
-PADDING = 16
-GUIDE_HEIGHT = 72
+INK_DELAY = 650  # ms after the last stroke, independent of the mark timestamp.
 
 
-def fit_picture(frame, width, height):
-    """Fit the entire shared frame below the guide, preserving its aspect."""
-    w, h = frame
-    scale = min((width - 2 * PADDING) / w, (height - 2 * PADDING - GUIDE_HEIGHT) / h)
-    if scale <= 0:
-        raise pointer.Refused("Display too small. Use Save time.")
-    w, h = w * scale, h * scale
-    return (width - w) / 2, (height + GUIDE_HEIGHT - h) / 2, w, h
-
-
-def decode_picture(jpeg, frame):
-    data = GLib.Bytes.new(base64.b64decode(jpeg, validate=True))
-    image = Gdk.Texture.new_from_bytes(data)
-    if [image.get_width(), image.get_height()] != frame:
-        raise ValueError
-    return image
+def window_at_pointer(at, hotspot, size, logical):
+    """Two measurements of the same cursor, on the layer and in the portal."""
+    x, y = at
+    w, h = logical
+    return (x - hotspot[0] * w / size[0], y - hotspot[1] * h / size[1], w, h)
 
 
 def position(rect, x, y):
@@ -43,49 +30,47 @@ class Target:
     bounds: tuple | None = None
 
 
-def snapshot(source, frame, anchor):
-    """Use verified desktop bounds or show the recording itself on one display."""
-    screen = source and isinstance(source[1], str)
+def snapshot(source, frame):
+    """Only the actual captured output may accept ink."""
+    if not source:
+        raise pointer.Refused("Share a window or screen for in-place marks.")
+    screen = isinstance(source[1], str)
     queries = ["Outputs", "OverviewState"]
-    if source and not screen:
+    if not screen:
         queries.extend(["Workspaces", "Windows"])
-    if source:
-        queries.append("Casts")
+    queries.append("Casts")
     outputs, overview, *rest = pointer.niri(*queries)
     if overview["is_open"]:
         raise pointer.Refused("Close overview and try again.")
-    if source and pointer.target(rest.pop()) != source:
-        raise pointer.Refused("Sharing changed. Check the preview.")
+    if pointer.target([c for c in rest.pop() if c["stream_id"] == source[0]]) != source:
+        raise pointer.Refused("Sharing changed. Check the source.")
     if screen:
         name = source[1]
         logical = outputs[name]["logical"]
         w, h = logical["width"], logical["height"]
-        # A cropped display can still be marked on a single shared frame.
-        fits = abs(w * frame[1] - h * frame[0]) <= 2 * max(w, h)
-        return name, Target(logical, bounds=(0, 0, w, h) if fits else None)
+        if abs(w * frame[1] - h * frame[0]) > 2 * max(w, h):
+            raise pointer.Refused("Waiting for display resize")
+        return name, Target(logical, bounds=(0, 0, w, h))
 
-    if source:
-        spaces, windows = rest
-        # The active window on another display need not have keyboard focus.
-        window = next((w for w in windows if w["id"] == source[1]), None)
-        if not window:
-            raise pointer.Refused("Shared window closed.")
-        for space in spaces:
-            if (space["is_active"] and space["active_window_id"] == window["id"]
-                    and space["id"] == window["workspace_id"] and space["output"]):
-                name = space["output"]
-                output = outputs[name]
-                identity = (window["id"], space["id"], window["layout"])
-                target = Target(output["logical"], identity)
-                try:
-                    target.bounds = pointer.window_bounds(window, output, frame)[1:]
-                except pointer.UnknownBounds:
-                    pass  # Tiled positions are usually absent. Use the actual frame.
-                return name, target
-
-    # A tab, hidden window or ambiguous cast can still be marked accurately.
-    # No need to inspect titles or guess which app is underneath the bar.
-    return anchor, Target(outputs[anchor]["logical"])
+    spaces, windows = rest
+    window = next((w for w in windows if w["id"] == source[1]), None)
+    if not window:
+        raise pointer.Refused("Shared window closed.")
+    for space in spaces:
+        if space["is_active"] and space["id"] == window["workspace_id"] and space["output"]:
+            name = space["output"]
+            output = outputs[name]
+            identity = (window["id"], space["id"], window["layout"])
+            target = Target(output["logical"], identity)
+            w, h = window["layout"]["window_size"]
+            if not (w and h) or abs(w * frame[1] - h * frame[0]) > 2 * max(w, h):
+                raise pointer.Refused("Waiting for window resize")
+            try:
+                target.bounds = pointer.window_bounds(window, output, frame)[1:]
+            except pointer.UnknownBounds:
+                pass  # Use compositor pointer metadata on scrolling tiles.
+            return name, target
+    raise pointer.Refused("Bring the shared window into view")
 
 
 def layer(monitor):
@@ -104,15 +89,32 @@ def layer(monitor):
 class Controls:
     """One armed gesture and outstanding save across all outputs."""
 
-    def __init__(self, send, source, frame, live, started):
+    def __init__(self, send, source, frame, started, native=False, linked=False):
         self.send, self.source, self.frame = send, source, frame
-        self.live, self.started = live, started
+        self.native, self.linked, self.started = native, linked, started
         self.panels = []
         self.light = self.stopping = False
         self.armed = False
         self.pending = self.feedback = self.timer = None
-        self.serial = 0
-        self.preview = self.refresh = self.requested = None
+        self.size = frame
+        self.cursor = None
+        self.stable_since = 0
+        self.flushing = False
+
+    def sample(self, size, cursor):
+        if self.size != size and self.armed:
+            self.changed()
+        if cursor != self.cursor or self.size != size:
+            self.stable_since = time.monotonic()
+        self.size, self.cursor = size, cursor
+        if cursor and self.armed:
+            for panel in self.panels:
+                if panel.calibrating:
+                    panel.measure(cursor)
+
+    def notify(self, text):
+        for panel in self.panels:
+            panel.status(text)
 
     def rebuild(self, monitors, *_):
         self.close("Displays changed. Press Mark again.")
@@ -132,7 +134,32 @@ class Controls:
                 panel.canvas.queue_draw()
 
     def changed(self, *_):
-        self.close("Size changed. Press Mark again.")
+        if self.armed and not self.pending and not self.feedback:
+            for panel in self.panels:
+                if panel.rect and panel.lines:
+                    panel.clear_delay()
+                    panel.commit()
+        self.close("Size changed")
+
+    def flush(self):
+        self.flushing = True
+        if self.armed and not self.pending and not self.feedback:
+            for panel in self.panels:
+                if panel.target and (panel.lines or panel.line):
+                    if panel.line:
+                        panel.lines.append(panel.line)
+                        panel.line = None
+                    if not panel.finishing:
+                        panel.clear_delay()
+                        panel.finish()
+                    if panel.calibrating or (panel.finishing and not panel.rect):
+                        return  # The cursor pair will finish the flush.
+        self.flushed()
+
+    def flushed(self):
+        if self.flushing:
+            self.flushing = False
+            self.send(b"flushed")
 
     def stop(self):
         if self.stopping or self.armed:
@@ -146,10 +173,12 @@ class Controls:
     def submit(self, name, at, **point):
         if self.pending or self.stopping:
             return
-        self.stop_preview()
         self.pending = name, bool(point)
+        if self.native and point:
+            point["size"] = self.size
         self.restart_timer()
         self.send(json.dumps(dict(at=at, frame=self.frame, output=name, **point)).encode())
+        self.flushed()
 
     def confirm(self, name, reply):
         if not self.pending or name != self.pending[0]:
@@ -159,7 +188,7 @@ class Controls:
         if reply == "p" and spatial:
             message = "Mark saved"
         elif reply == "t":
-            message = "Time saved. Place in replay." if spatial else "Time saved"
+            message = "Frame saved"
         else:
             message = "Check Marks. Save unconfirmed."
         if self.armed:
@@ -187,7 +216,6 @@ class Controls:
         return False
 
     def close(self, text="Cancelled"):
-        self.stop_preview()
         self.armed = False
         self.feedback = None
         # The pipe replies once per event (or disconnects), keyed only by
@@ -204,62 +232,24 @@ class Controls:
         if self.armed or self.pending or self.stopping:
             return
         try:
-            self.anchor = anchor
-            name, target = snapshot(self.source, self.frame, anchor)
+            if self.linked:
+                self.send(b'{"command":"arm"}')
+                return
+            name, target = snapshot(self.source, self.size)
+            if not target.bounds and not self.native:
+                raise pointer.Refused("Use system capture for this tile")
             names = {panel.name for panel in self.panels}
             if None in names or len(names) != len(self.panels) or name not in names:
                 raise pointer.Refused("Check displays and press Mark again.")
             self.destination = name
             self.armed = True
             for panel in self.panels:
-                panel.show(target if panel.name == name else None)
-                if panel.name == name and not target.bounds:
-                    self.preview = panel
+                panel.show(target if panel.name == name else None, shortcut=anchor is None)
             self.restart_timer()
-            if self.preview:
-                self.request_picture()
         except pointer.Refused as exc:
             self.close(str(exc))
         except (OSError, KeyError, TypeError, ValueError, RuntimeError):
             self.close("Check niri and active share")
-
-    def stop_preview(self):
-        if self.refresh:
-            GLib.source_remove(self.refresh)
-        self.preview = self.refresh = self.requested = None
-
-    def request_picture(self):
-        self.serial += 1
-        self.requested = self.serial
-        self.refresh = GLib.timeout_add(2000, self.unavailable)
-        self.send(json.dumps({"preview": self.serial}).encode())
-        return False
-
-    def unavailable(self):
-        self.refresh = None
-        self.close("Preview unavailable. Use Save time.")
-        return False
-
-    def picture(self, serial, jpeg):
-        panel = self.preview
-        if not panel or serial != self.requested:
-            return  # Cancel, resize, a new Mark or a click beat the frame.
-        GLib.source_remove(self.refresh)
-        self.requested = self.refresh = None
-        logical = panel.target.logical
-        try:
-            image = decode_picture(jpeg, self.frame)
-            panel.rect = fit_picture(self.frame, logical["width"], logical["height"])
-        except (ValueError, GLib.Error):
-            self.unavailable()
-            return
-        panel.surface.add_css_class("preview")
-        panel.picture.set_paintable(image)
-        panel.canvas.queue_draw()
-        # One outstanding request. Never repeat a potentially recursive screen.
-        if self.live:
-            self.refresh = GLib.timeout_add(85, self.request_picture)
-
 
 class Panel:
     def __init__(self, monitor, controls):
@@ -280,15 +270,17 @@ class Panel:
         box.append(self.label)
         self.clock()
         self.clock_id = GLib.timeout_add(500, self.clock)
-        for text, callback in [("Mark", lambda: controls.arm(self.name)), ("Save time", self.save_time),
+        for text, callback in [("Mark", lambda: controls.arm(self.name)), ("Save frame", self.save_time),
                                ("Stop & save", controls.stop), ("↕", self.move)]:
             button = Gtk.Button(label=text)
             button.connect("clicked", lambda _, fn=callback: fn())
             if text == "Mark":
+                self.mark_button = button
                 button.add_css_class("mark")
-                button.set_tooltip_text("Click a target in the shared picture")
-            elif text == "Save time":
-                button.set_tooltip_text("Save this moment and place the mark in replay")
+                button.set_visible(bool(controls.source or controls.linked))
+                button.set_tooltip_text("Click or draw on the shared window")
+            elif text == "Save frame":
+                button.set_tooltip_text("Keep this moment without highlighting a target")
             elif text == "Stop & save":
                 button.add_css_class("stop")
             elif text == "↕":
@@ -340,35 +332,35 @@ class Panel:
 
     def dismiss(self):
         if self.surface:
+            self.clear_delay()
             surface, self.surface = self.surface, None
             surface.destroy()
-            self.picture = None
             self.win.get_child().set_opacity(1)
 
-    def show(self, target):
+    def show(self, target, shortcut=False):
         self.target = target
         self.rect = target.bounds if target else None
-        self.preview = bool(target and not self.rect)
-        self.guide_top = self.preview or self.bottom
-        self.error = self.picture = self.flash = None
+        self.guide_top = self.bottom
+        self.error = self.flash = self.delay = self.anchor = None
+        self.calibrating = self.finishing = False
+        self.lines = []
+        self.line = None
+        # Never pair the previous sample with a pointer that just moved
+        # from a floating toolbar. A stable hover shortcut can pair on enter.
+        self.hint_cursor = self.controls.cursor if (
+            shortcut and target and not self.rect and time.monotonic() - self.controls.stable_since > .10) else None
+        self.pair_at = None
         self.surface = layer(self.monitor)
         for edge in (Layer.Edge.LEFT, Layer.Edge.TOP, Layer.Edge.RIGHT, Layer.Edge.BOTTOM):
             Layer.set_anchor(self.surface, edge, True)
         self.canvas = Gtk.DrawingArea()
         self.canvas.set_draw_func(self.draw)
         self.canvas.set_cursor_from_name("crosshair" if target else "default")
-        if self.preview:
-            self.picture = Gtk.Picture(can_shrink=True, can_target=False)
-            self.picture.set_margin_top(PADDING + GUIDE_HEIGHT)
-            self.picture.set_margin_start(PADDING)
-            self.picture.set_margin_end(PADDING)
-            self.picture.set_margin_bottom(PADDING)
-            overlay = Gtk.Overlay()
-            overlay.set_child(self.picture)
-            overlay.add_overlay(self.canvas)
-            self.surface.set_child(overlay)
-        else:
-            self.surface.set_child(self.canvas)
+        self.surface.set_child(self.canvas)
+        motion = Gtk.EventControllerMotion()
+        motion.connect("enter", self.enter)
+        motion.connect("motion", self.motion)
+        self.canvas.add_controller(motion)
         self.gesture = Gtk.GestureDrag()
         self.gesture.set_button(0)
         self.gesture.connect("drag-begin", self.begin)
@@ -380,25 +372,78 @@ class Panel:
         # leave the old buttons visible, so commit one alpha step instead.
         self.win.get_child().set_opacity(1 / 255)
 
+    def clear_delay(self):
+        if self.delay:
+            GLib.source_remove(self.delay)
+            self.delay = None
+
+    def motion(self, controller, x, y):
+        self.location = x, y
+
+    def enter(self, controller, x, y):
+        self.motion(controller, x, y)
+        if not self.surface or self.rect or not self.target or self.calibrating:
+            return
+        if self.hint_cursor:
+            if self.pair_at and any(abs(a - b) > 2 for a, b in zip(self.pair_at, (x, y))):
+                # The pointer moved while the layer was transparent. Retake
+                # the pair at rest instead of accepting an offset drawing.
+                self.hint_cursor = None
+                self.clear_delay()
+                self.delay = GLib.timeout_add(90, self.finish)
+                return
+            self.rect = window_at_pointer((x, y), self.hint_cursor, self.controls.size,
+                                          self.target.window[2]["window_size"])
+            self.canvas.queue_draw()
+            if self.finishing:
+                self.commit()
+
     def active(self, gesture):
         return (self.surface and gesture is self.gesture and self.controls.armed
-                and not self.controls.pending and not self.controls.feedback)
+                and not self.finishing and not self.controls.pending and not self.controls.feedback)
 
     def begin(self, gesture, x, y):
         if not self.active(gesture):
             return
-        self.at = time.time() * 1000
         self.button = gesture.get_current_button()
         self.start = (x, y)
         self.action = self.hit(x, y)
-        self.initial_rect = self.rect
-        self.moved = False
+        if self.action or self.button != 1 or not self.target:
+            return
+        if sum(map(len, self.lines)) >= 4096:
+            return
+        self.location = x, y
+        self.clear_delay()
+        self.controls.restart_timer()
+        if not self.lines:
+            self.at = time.time() * 1000
+            try:
+                self.verify()
+                if self.rect:
+                    position(self.rect, x, y)
+            except pointer.Refused as exc:
+                self.error = str(exc)
+                self.canvas.queue_draw()
+                return
+            except (OSError, KeyError, TypeError, ValueError):
+                self.controls.close("Check recording and shared app")
+                return
+        self.line = [(x, y, max(self.elapsed(), self.lines[-1][-1][2]) if self.lines else 0)]
+        self.error = None
+
+    def elapsed(self):
+        return min(120000, max(0, round(time.time() * 1000 - self.at)))
 
     def update(self, gesture, dx, dy):
-        if not self.active(gesture):
+        if not self.active(gesture) or not self.line:
             return
-        if max(abs(dx), abs(dy)) > 6:
-            self.moved = True
+        x, y = self.location = self.start[0] + dx, self.start[1] + dy
+        px, py, previous = self.line[-1]
+        if max(abs(x - px), abs(y - py)) < (4 if len(self.line) == 1 else 1):
+            return
+        if sum(map(len, self.lines)) + len(self.line) < 4096:
+            self.line.append((x, y, max(previous, self.elapsed())))
+        self.canvas.queue_draw()
 
     def end(self, gesture, dx, dy):
         if not self.active(gesture):
@@ -409,36 +454,83 @@ class Panel:
             controls.close()
             return
         if self.action:
-            if self.hit(x + dx, y + dy) != self.action:
-                return
-            if self.action == "Cancel":
-                controls.close()
-                return
-            if self.action == "Move guide":
-                self.guide_top = not self.guide_top
-            controls.restart_timer()
-            self.canvas.queue_draw()
+            if self.hit(x + dx, y + dy) == self.action:
+                if self.action == "Cancel":
+                    controls.close()
+                elif self.action == "Move guide":
+                    self.guide_top = not self.guide_top
+                    self.canvas.queue_draw()
             return
-        if not self.target or not self.initial_rect or self.initial_rect != self.rect:
-            return  # Shield other displays and ignore clicks before a frame arrives.
+        if not self.line or not self.target:
+            return
+        self.update(gesture, dx, dy)
+        self.lines.append(self.line)
+        self.line = None
+        self.canvas.queue_draw()
+        if (len(self.lines) > 1 or len(self.lines[0]) > 1) and len(self.lines) < 64 and sum(map(len, self.lines)) < 4096:
+            self.delay = GLib.timeout_add(INK_DELAY, self.finish)
+        elif not self.rect:
+            self.delay = GLib.timeout_add(260, self.finish)  # Absorb a double click.
+        else:
+            self.finish()
+
+    def finish(self):
+        self.delay = None
+        if not self.surface or not self.lines:
+            return False
+        self.finishing = True
+        if self.rect:
+            self.commit()
+        else:
+            # With a scrolling tile, the compositor knows where the pointer
+            # is in the stream but hides it while our layer owns input. Once
+            # the gesture is over let the source receive one hover, then pair
+            # that sample with the layer's enter coordinates on this display.
+            self.calibrating = True
+            self.pair_at = self.location
+            self.surface.get_surface().set_input_region(cairo.Region())
+            self.canvas.queue_draw()
+            self.delay = GLib.timeout_add(1000, self.missing)
+        return False
+
+    def missing(self):
+        self.delay = None
+        self.controls.close("Point inside the shared window")
+        self.controls.flushed()
+        return False
+
+    def measure(self, cursor):
+        self.calibrating = False
+        self.hint_cursor = cursor
+        self.surface.get_surface().set_input_region(None)
+        self.canvas.queue_draw()
+
+    def verify(self):
+        name, current = snapshot(self.controls.source, self.controls.size)
+        if (name != self.name or current != self.target
+                or self.canvas.get_width() != current.logical["width"]
+                or self.canvas.get_height() != current.logical["height"]):
+            raise pointer.Refused("Source moved")
+
+    def commit(self):
+        self.clear_delay()
+        controls = self.controls
         try:
-            name, current = snapshot(controls.source, controls.frame, controls.anchor)
-            width, height = self.canvas.get_width(), self.canvas.get_height()
-            if (name != self.name or current != self.target or width != current.logical["width"]
-                    or height != current.logical["height"]):
-                raise pointer.Refused("Picture changed. Press Mark again.")
-            if self.moved or max(abs(dx), abs(dy)) > 6 or time.time() * 1000 - self.at > 1000:
-                raise pointer.Refused("Click once inside the border.")
-            try:
-                position(self.rect, x + dx, y + dy)
-                u, v = position(self.rect, x, y)
-            except pointer.Refused as exc:
-                self.error = str(exc)
-                controls.restart_timer()
-                self.canvas.queue_draw()
-                return
-            self.flash = x, y
-            controls.submit(self.name, self.at, x=u, y=v)
+            # Bounds known at first press remain valid for that video frame,
+            # even if the source moved while waiting for another stroke.
+            if not self.target.bounds and self.pair_at:
+                self.verify()
+            position(self.rect, *self.lines[0][0][:2])
+            left, top, w, h = self.rect
+
+            def point(x, y, dt):
+                return [round(max(0, min(1, (x - left) / w)), 6),
+                        round(max(0, min(1, (y - top) / h)), 6), dt]
+
+            points = [[point(*p) for p in line] for line in self.lines]
+            self.flash = self.lines[0][0][:2]
+            extra = {"strokes": points} if len(points) > 1 or len(points[0]) > 1 else {}
+            controls.submit(self.name, self.at, x=points[0][0][0], y=points[0][0][1], **extra)
             for panel in controls.panels:
                 panel.canvas.queue_draw()
         except pointer.Refused as exc:
@@ -451,7 +543,7 @@ class Panel:
         left = (width - size) / 2
         top = 12 if self.guide_top else height - 76
         buttons = [("Cancel", 82)]
-        if self.rect and not self.preview:
+        if self.target:
             buttons.append(("Move guide", 106))
         right = left + size - 4
         boxes = {}
@@ -470,18 +562,28 @@ class Panel:
     def guidance(self):
         if not self.target:
             return f"Mark on {self.controls.destination}", "Right-click anywhere to cancel"
-        if self.preview and not self.rect:
-            return "Loading the shared picture…", "Right-click anywhere to cancel"
-        if self.preview:
-            detail = "Live preview" if self.controls.live else "Snapshot"
-        else:
-            detail = f"Shared on {self.name}"
-        return self.error or "Click the target to save a mark", detail + " · Right-click to cancel"
+        detail = "Right-click to cancel · Strokes save together after a short pause"
+        return self.error or "Click to mark or drag to draw", detail
+
+    def draw_ink(self, ctx):
+        if not self.lines and not self.line:
+            return
+        ctx.set_line_cap(1)
+        ctx.set_line_join(1)
+        for pen, rgb in [(7, (.05, .1, .12)), (4, (1, .8, .15))]:
+            ctx.set_source_rgb(*rgb)
+            ctx.set_line_width(pen)
+            for line in self.lines + ([self.line] if self.line else []):
+                ctx.move_to(*line[0][:2])
+                for x, y, _ in line:
+                    ctx.line_to(x, y)
+                ctx.stroke()
 
     def draw(self, area, ctx, width, height):
         saving = self.controls.pending or self.controls.feedback
-        ctx.set_source_rgba(0, 0, 0, .004 if saving or self.preview else .15)
+        ctx.set_source_rgba(0, 0, 0, .004)
         ctx.paint()
+        self.draw_ink(ctx)
         if saving:
             if not self.controls.feedback or not self.flash:
                 return
@@ -541,7 +643,7 @@ def main():
     gi.require_version("Gdk", "4.0")
     from gi.repository import Gdk, GLib, Gtk, Gtk4LayerShell as Layer
 
-    # Read chunks on the GLib loop. Image messages span many pipe writes.
+    # Read commands and samples on the GLib loop.
     channel = sys.stdin.buffer.raw
 
     def send(packet):
@@ -554,9 +656,6 @@ def main():
     style = Gtk.CssProvider()
     style.load_from_data(b"""
       window { background: transparent; box-shadow: none; }
-      /* With an opaque, full-display surface niri can stop delivering
-         frame callbacks to the shared app underneath the guide. */
-      window.preview { background: rgba(10, 22, 25, .98); }
       .panel { background: #102b30; color: white; padding: 6px 8px; border-radius: 12px; }
       .panel label { font-weight: bold; }
       .panel button { background: #315157; color: white; border: 0; padding: 5px 10px; }
@@ -585,18 +684,25 @@ def main():
                 return False
             buffer.extend(chunk)
             if b"\n" not in chunk:
-                return True  # Don't rescan a partial image on every pipe read.
+                return True
             while b"\n" in buffer:
                 end = buffer.index(b"\n")
                 update = json.loads(buffer[:end])
                 del buffer[:end + 1]
                 if "theme" in update:
                     controls.theme(update["theme"] == "light")
-                elif "frame" in update:
-                    controls.frame = update["frame"]
-                    controls.changed()
-                elif "preview" in update:
-                    controls.picture(update["preview"], update["jpeg"])
+                elif "linked" in update:
+                    controls.linked = update["linked"]
+                    for panel in controls.panels:
+                        panel.mark_button.set_visible(controls.linked)
+                elif "flush" in update:
+                    controls.flush()
+                elif "arm" in update:
+                    controls.arm(None)
+                elif "feedback" in update:
+                    controls.notify(update["feedback"])
+                elif "sample" in update:
+                    controls.sample(update["size"], update["cursor"])
                 else:
                     controls.confirm(update["output"], update["reply"])
             return True

@@ -70,9 +70,7 @@ main { margin: 0 3vw }
 #status { color: var(--ink) }
 #surface:empty, #size:empty, #clock:empty { display: none }
 #session button { padding: 6px 10px; font-size: 14px }
-#session #togglePreview { margin-left: auto }
 video { position: absolute; width: 100%; height: 100%; object-fit: contain }
-.live video { cursor: crosshair }
 #overlay { position: absolute; inset: 0; pointer-events: none; overflow: hidden }
 .pin { display: grid; place-items: center; position: absolute; width: 36px; height: 36px; transform: translate(-50%, -50%); border: 4px solid #ffca28; border-radius: 50%; box-shadow: 0 0 0 2px #151c21, inset 0 0 0 2px #151c21 }
 .pin b { position: absolute; left: 28px; bottom: 25px; color: #15252a; background: #ffca28; border-radius: 20px; padding: 0 6px; font-size: 14px }
@@ -110,25 +108,17 @@ dialog .bar { padding-bottom: 0; justify-content: flex-end }
 #textTitle { color: var(--ink); margin: 0 auto 0 0 }
 #copyText { width: auto; font-weight: 600 }
 
-/* Chrome's optional floating preview, sharing the same recording. */
+/* No captured pixels in the floating controls. */
 .mini { padding: 8px; background: var(--surface); font-size: 14px; height: 100vh;
   display: flex; flex-direction: column; gap: 6px }
-.mini .picture { position: relative; flex: 1; min-height: 100px; background: #101e22 }
-.mini video { cursor: crosshair }
-.mini .pin { width: 22px; height: 22px; border-width: 3px }
-.mini .pin b { left: 17px; bottom: 14px; font-size: 12px }
 .mini .bar { padding: 0; gap: 6px; justify-content: flex-end; font-size: 14px }
 .mini .bar span { margin-right: auto; font-variant-numeric: tabular-nums }
-.mini .previewHelp { display: flex; align-items: center; gap: 8px; color: var(--muted);
-  font-size: 13px; line-height: 1.35 }
-.mini .previewHelp span { flex: 1 }
 .mini button { padding: 6px 8px; font-size: 14px; line-height: 1.5 }
 @media (max-width: 350px) {
   .mini .bar, .mini button { font-size: 13px }
   .mini .bar span { flex: 1; line-height: 1.2 }
   .mini button { padding: 5px 6px }
   .mini .stop::before { display: none }
-  .mini .previewHelp { font-size: 12px }
 }
 
 @media (max-width: 950px) {
@@ -162,3 +152,28 @@ dialog .bar { padding-bottom: 0; justify-content: flex-end }
   #liveTools button { font-size: 13px; padding: 7px }
   #liveTools .stop::before { display: none }
 }
+
+#desktopOption, #trackOption { display: flex; align-items: center; gap: 7px; color: var(--muted); font-size: 14px; cursor: pointer }
+#desktopOption { margin-top: 16px }
+#desktop { margin: 0; width: 16px; height: 16px }
+#review .bar { padding: 10px 0 0; gap: 12px }
+#review button { font-size: 14px; padding: 6px 12px }
+#addMark[aria-pressed=true] { border-color: var(--accent); background: var(--hover) }
+#moment { margin-left: auto; font-size: 13px; font-variant-numeric: tabular-nums }
+#timeline { height: 56px; position: relative; margin-top: 10px; background: #101e22; border-radius: 8px; overflow: hidden }
+#thumbnails, #scrub, #ticks { position: absolute; inset: 0; width: 100%; height: 100%; margin: 0 }
+#thumbnails { display: flex; opacity: .8 }
+#thumbnails canvas { flex: 1 1 0; height: 100%; min-width: 0; object-fit: cover; border-right: 1px solid #fff4 }
+#ticks i { position: absolute; top: 0; width: 3px; height: 30%; background: #ffca28; box-shadow: 0 0 0 1px #000b; border-radius: 0 0 2px 2px }
+#scrub { appearance: none; background: transparent; cursor: ew-resize }
+#scrub:focus-visible { outline: 2px solid #ffca28; outline-offset: -2px }
+#scrub::-webkit-slider-thumb { appearance: none; height: 56px; width: 4px; background: white; box-shadow: 0 0 0 1px #12282c, 0 0 5px #0008 }
+#ink, .drawing { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none }
+#ink { pointer-events: auto; touch-action: none; cursor: crosshair }
+#playhead { position: absolute; pointer-events: none; width: 10px; height: 10px; background: #00e3db; border: 2px solid #102f31; border-radius: 50%; transform: translate(-50%, -50%); box-shadow: 0 0 0 1px white }
+
+#setup { margin-block: 10px; font-size: 14px; color: var(--muted) }
+#setup code { overflow-wrap: anywhere }
+#steps { display: flex; gap: 4px }
+#steps svg { margin: 0 }
+#steps button { padding: 6px 8px }

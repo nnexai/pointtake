@@ -1,4 +1,4 @@
-// Non-activating macOS controls. Chrome owns capture; use only local mouse events.
+// Non-activating macOS controls. No screen pixels or global event tap.
 import AppKit
 
 @MainActor
@@ -14,12 +14,16 @@ func makePanel() -> NSPanel {
     return window
 }
 
-// Only the panel uses global coordinates. Mouse events, borders and previews
-// use flipped logical points within a single display.
+// ScreenCaptureKit and Core Graphics count down from the primary display’s top.
+// Each overlay draws and accepts events in its own flipped logical points.
 struct Display: Equatable {
     let id: UInt32
     let frame: NSRect
     let scale: CGFloat
+
+    func local(_ source: CGRect, primaryTop: CGFloat) -> CGRect {
+        source.offsetBy(dx: -frame.minX, dy: frame.maxY - primaryTop)
+    }
 
     @MainActor static func current() -> [Display] {
         NSScreen.screens.compactMap { screen in
@@ -35,8 +39,7 @@ final class GuideView: NSView {
     let screen: Display
     let help = NSTextField(wrappingLabelWithString: "")
     var area: NSRect?, hit: NSPoint?
-    var preview = false
-    var image: NSImage?
+    var strokes = [[NSPoint]]()
 
     init(display: Display, guide: Guide) {
         self.screen = display
@@ -63,32 +66,38 @@ final class GuideView: NSView {
     }
 
     func prompt(_ text: String, saving: Bool = false) {
-        let hint = preview ? "To cancel, click this message or right-click." : "Click here to move help. Right-click to cancel."
+        let hint = "Click here to move help. Right-click to cancel."
         help.stringValue = saving ? text : text + "\n" + hint
         let limit = NSRect(x: 0, y: 0, width: bounds.width - 32, height: bounds.height)
         let size = help.cell!.cellSize(forBounds: limit)
         help.setFrameSize(NSSize(width: ceil(size.width) + 12, height: ceil(size.height) + 4))
-        if preview {
-            help.setFrameOrigin(NSPoint(x: bounds.midX - help.frame.width / 2, y: 30))
-        } else {
-            moveHelp(toTop: (hit?.y ?? area?.midY ?? 0) >= bounds.midY)
-        }
+        moveHelp(toTop: (hit?.y ?? area?.midY ?? 0) >= bounds.midY)
         needsDisplay = true
     }
 
     override func draw(_ dirtyRect: NSRect) {
         // A completely clear window passes clicks through on macOS.
-        NSColor.black.withAlphaComponent(image == nil ? 0.08 : 0.94).setFill()
+        NSColor.black.withAlphaComponent(0.012).setFill()
         bounds.fill(using: .copy)
         NSColor.systemYellow.setStroke()
         if let box = area {
-            image?.draw(in: box, from: .zero, operation: .copy, fraction: 1,
-                        respectFlipped: true, hints: nil)
             let border = NSBezierPath(rect: box.insetBy(dx: 1.5, dy: 1.5))
             border.lineWidth = 3
             border.stroke()
         }
-        if let p = hit {
+        for width in [CGFloat(7), CGFloat(4)] {
+            (width == 7 ? NSColor.black : NSColor.systemYellow).setStroke()
+            for line in strokes where line.count > 1 {
+                let path = NSBezierPath()
+                path.lineWidth = width
+                path.lineCapStyle = .round
+                path.lineJoinStyle = .round
+                path.move(to: line[0])
+                for p in line.dropFirst() { path.line(to: p) }
+                path.stroke()
+            }
+        }
+        if let p = hit, strokes.first?.count == 1 {
             let ring = NSBezierPath(ovalIn: NSRect(x: p.x - 18, y: p.y - 18, width: 36, height: 36))
             ring.lineWidth = 4
             ring.stroke()
@@ -119,15 +128,17 @@ final class Guide: NSObject {
     var send: (Data) -> Void = { FileHandle.standardOutput.write($0) }
     var displays: () -> [Display] = { Display.current() }
     var size = [Int]()
-    var monitor = false, live = false
+    var linked = false
+    private var rect: CGRect?
+    private var sourceSize = [Int]()
+    private lazy var mark = NSButton(title: "Mark", target: self, action: #selector(arm))
     var started = 0.0, resumeClock = 0.0
 
     private var layout = [Display]()
-    private var matches = [Display]()
-    private var preview: GuideView?
-    private var serial = 0
-    private var requested: Int?
-    private var refresh: Timer?
+    private(set) var delay: Timer?
+    private var firstPress = 0.0
+    private var lines = [[[Double]]]()
+    private var drawing: GuideView?
     private var panels = [NSPanel]()
     var views: [GuideView] { panels.compactMap { $0.contentView as? GuideView } }
 
@@ -135,18 +146,12 @@ final class Guide: NSObject {
         let view: GuideView
         let point: NSPoint
         let at: Double
-        var moved = false
     }
     private(set) var press: Press?
     private enum Save { case mark, time }
     private var pending: Save?
     private var expiredReplies = 0
     private(set) var timer: Timer?
-
-    private func fits(_ rect: NSRect) -> Bool {
-        let w = CGFloat(size[0]), h = CGFloat(size[1])
-        return abs(rect.width * h - rect.height * w) <= 8 * max(w, h)
-    }
 
     func moveBar(to screen: NSScreen) {
         let visible = screen.visibleFrame
@@ -166,6 +171,7 @@ final class Guide: NSObject {
     }
 
     @objc func screensChanged(_ notification: Notification? = nil) {
+        flush()
         closeGuide("New layout")
         // AppKit usually relocates the bar on disconnect. Recover it if stranded.
         if !NSScreen.screens.contains(where: { $0.visibleFrame.intersects(bar.frame) }),
@@ -173,10 +179,10 @@ final class Guide: NSObject {
     }
 
     func show(on screen: NSScreen) {
-        let mark = NSButton(title: "Mark", target: self, action: #selector(arm))
-        let time = NSButton(title: "Save time", target: self, action: #selector(saveTime))
-        time.toolTip = "Save this moment and place the mark in replay"
-        mark.toolTip = "Click a target in the shared picture"
+        let time = NSButton(title: "Save frame", target: self, action: #selector(saveTime))
+        time.toolTip = "Keep the whole picture with the narration"
+        mark.toolTip = "Click or drag on the shared source"
+        mark.isEnabled = linked || rect != nil
         NotificationCenter.default.addObserver(self, selector: #selector(screensChanged(_:)),
             name: NSApplication.didChangeScreenParametersNotification, object: nil)
         updateClock()
@@ -233,7 +239,10 @@ final class Guide: NSObject {
             timer?.invalidate()
             timer = nil
         }
-        stopPreview()
+        delay?.invalidate()
+        delay = nil
+        drawing = nil
+        lines = []
         press = nil
         for panel in panels { panel.close() }
         panels.removeAll()
@@ -241,14 +250,15 @@ final class Guide: NSObject {
         bar.orderFrontRegardless()
     }
 
-    private func submit(_ at: Double, position: NSPoint? = nil) {
+    private func submit(_ at: Double, mark: Bool = false) {
         var event: [String: Any] = ["output": "mac", "frame": size, "at": at]
-        if let point = position {
-            event["x"] = Double(point.x)
-            event["y"] = Double(point.y)
+        if mark {
+            event["size"] = sourceSize
+            event["x"] = lines[0][0][0]
+            event["y"] = lines[0][0][1]
+            if lines.count > 1 || lines[0].count > 1 { event["strokes"] = lines }
         }
-        stopPreview()
-        pending = position == nil ? .time : .mark
+        pending = mark ? .mark : .time
         deadline()
         if let data = try? JSONSerialization.data(withJSONObject: event) {
             send(data + [10])
@@ -262,96 +272,46 @@ final class Guide: NSObject {
     }
 
     @objc func stopRecording(_ button: NSButton) {
+        flush()
         button.isEnabled = false
         feedback("Stopping…")
         send(Data("stop\n".utf8))
     }
 
-    private func stopPreview() {
-        refresh?.invalidate()
-        refresh = nil
-        requested = nil
-        preview = nil
-    }
-
-    @objc private func requestPicture() {
-        guard preview != nil else { return }
-        serial += 1
-        requested = serial
-        refresh = Timer.scheduledTimer(timeInterval: 2, target: self, selector: #selector(unavailable),
-                                       userInfo: nil, repeats: false)
-        send(Data("{\"preview\":\(serial)}\n".utf8))
-    }
-
-    @objc private func unavailable() {
-        closeGuide("Use Save time")
-    }
-
-    private func picture(_ id: Int, jpeg: String) {
-        guard let view = preview, id == requested else { return }
-        refresh?.invalidate()
-        requested = nil
-        guard let data = Data(base64Encoded: jpeg),
-              let bitmap = NSBitmapImageRep(data: data),
-              bitmap.pixelsWide == size[0], bitmap.pixelsHigh == size[1] else {
-            unavailable()
-            return
-        }
-        let image = NSImage(size: bitmap.size)
-        image.addRepresentation(bitmap)
-        view.image = image
-        if view.area == nil {
-            let frame = view.bounds
-            let scale = min((frame.width - 32) / CGFloat(size[0]), (frame.height - 104) / CGFloat(size[1]))
-            guard scale > 0 else { unavailable(); return }
-            let w = CGFloat(size[0]) * scale, h = CGFloat(size[1]) * scale
-            view.area = NSRect(x: (frame.width - w) / 2, y: 88 + (frame.height - 104 - h) / 2,
-                               width: w, height: h)
-            view.prompt(live ? "Click the target in the live preview." : "Click the target in this snapshot.")
-        }
-        view.needsDisplay = true
-        // At most one frame in flight. A screen must never show a repeating image.
-        if live {
-            refresh = Timer.scheduledTimer(timeInterval: 0.085, target: self, selector: #selector(requestPicture),
-                                           userInfo: nil, repeats: false)
-        }
-    }
-
     @objc func arm() {
         guard pending == nil, panels.isEmpty else { return }
-        layout = displays()
-        matches = monitor ? layout.filter { fits($0.frame) } : []
-        guard !layout.isEmpty else {
-            feedback("No display")
+        if linked {
+            send(Data("{\"command\":\"arm\"}\n".utf8))
             return
         }
-        let anchor = layout.first { $0.frame == bar.screen?.frame } ?? layout[0]
+        layout = displays()
+        guard let source = rect, let primary = layout.first,
+              layout.contains(where: { $0.local(source, primaryTop: primary.frame.maxY)
+                  .intersects(CGRect(origin: .zero, size: $0.frame.size)) }) else {
+            feedback("Source hidden")
+            return
+        }
         bar.orderOut(nil)
         for display in layout {
             let panel = makePanel()
             let view = GuideView(display: display, guide: self)
             panel.hasShadow = false
+            panel.level = .screenSaver
             panel.setFrame(display.frame, display: false)
             panel.contentView = view
-            panels.append(panel)
-        }
-        for view in views {
-            if matches.contains(view.screen) {
-                view.area = view.bounds
-                view.prompt(matches.count == 1 ? "Click a target on this shared display."
-                    : "Several displays fit. Click a target only on the one shared in Chrome.")
-            } else if matches.isEmpty && view.screen == anchor {
-                preview = view
-                view.preview = true
-                view.prompt("Loading the shared picture…")
+            let area = display.local(source, primaryTop: primary.frame.maxY)
+            if area.intersects(view.bounds) {
+                // Keep the *full* source rectangle for projection, even for
+                // a window spanning displays or partly beyond an edge.
+                view.area = area
+                view.prompt("Click to mark or drag to draw. Nearby strokes save together.")
             } else {
-                // Shield the other displays so a stray click cannot activate an app.
-                view.prompt("Click inside the yellow border on the other display.")
+                view.prompt("Mark on the shared display.")
             }
+            panels.append(panel)
         }
         deadline()
         for panel in panels { panel.orderFrontRegardless() }
-        requestPicture()
     }
 
     func accepts(_ view: GuideView) -> Bool {
@@ -366,53 +326,89 @@ final class Guide: NSObject {
     }
 
     func begin(_ view: GuideView, at point: NSPoint, count: Int) {
-        guard accepts(view), count == 1, press == nil, view.bounds.contains(point) else { return }
+        guard accepts(view), press == nil, view.bounds.contains(point) else { return }
         if view.help.frame.contains(point) {
-            if view.preview {
-                closeGuide("Cancelled")
-            } else {
-                view.moveHelp(toTop: view.help.frame.midY >= view.bounds.midY)
-            }
+            view.moveHelp(toTop: view.help.frame.midY >= view.bounds.midY)
             return
         }
-        guard view.area != nil else { return }
-        press = Press(view: view, point: point, at: Date().timeIntervalSince1970 * 1000)
+        guard let box = view.area, box.contains(point), lines.count < 64,
+              lines.reduce(0, { $0 + $1.count }) < 4096 else { return }
+        delay?.invalidate()
+        delay = nil
+        deadline()
+        let at = Date().timeIntervalSince1970 * 1000
+        if lines.isEmpty { firstPress = at }
+        drawing = view
+        press = Press(view: view, point: point, at: at)
+        view.strokes.append([point])
+        lines.append([sample(point, box: box, at: at)])
+    }
+
+    private func sample(_ p: NSPoint, box: NSRect, at: Double) -> [Double] {
+        let elapsed = max(lines.last?.last?[2] ?? 0, min(120000, (at - firstPress).rounded()))
+        return [Double((p.x - box.minX) / box.width), Double((p.y - box.minY) / box.height), elapsed]
     }
 
     func move(_ view: GuideView, to b: NSPoint) {
-        guard let down = press, down.view === view else { return }
-        let a = down.point
-        guard down.moved || max(abs(b.x - a.x), abs(b.y - a.y)) > 6 else { return }
-        press?.moved = true
+        guard let down = press, down.view === view, let box = view.area,
+              let a = view.strokes.last?.last, lines.reduce(0, { $0 + $1.count }) < 4096 else { return }
+        let p = NSPoint(x: max(box.minX, min(box.maxX, b.x)), y: max(box.minY, min(box.maxY, b.y)))
+        let threshold: CGFloat = lines.last?.count == 1 ? 4 : 1
+        guard max(abs(p.x - a.x), abs(p.y - a.y)) >= threshold else { return }
+        lines[lines.count - 1].append(sample(p, box: box, at: Date().timeIntervalSince1970 * 1000))
+        view.strokes[view.strokes.count - 1].append(p)
+        view.needsDisplay = true
     }
 
     func end(_ view: GuideView, at point: NSPoint) {
-        guard accepts(view), press != nil else { return }
-        defer { press = nil }
+        guard accepts(view), let down = press, down.view === view else { return }
         move(view, to: point)
-        guard let down = press, down.view === view else { return }
-        let a = down.point
-        guard !down.moved, let box = view.area, box.contains(a), box.contains(point),
-              Date().timeIntervalSince1970 * 1000 - down.at < 1000 else {
-            view.prompt("Click once inside the yellow border.")
-            deadline()
-            return
+        press = nil
+        if (lines.count == 1 && lines[0].count == 1) || lines.count == 64 {
+            flush()
+        } else {
+            delay = Timer.scheduledTimer(timeInterval: 0.65, target: self, selector: #selector(flush),
+                                         userInfo: nil, repeats: false)
         }
-        view.hit = a
-        for overlay in views { overlay.prompt("Saving mark…", saving: true) }
-        submit(down.at, position: NSPoint(x: (a.x - box.minX) / box.width, y: (a.y - box.minY) / box.height))
+    }
+
+    @objc func flush() {
+        delay?.invalidate()
+        delay = nil
+        guard pending == nil, let view = drawing, !lines.isEmpty, view.hit == nil else { return }
+        press = nil
+        view.hit = view.strokes.first?.first
+        for overlay in views { overlay.prompt("Saving…", saving: true) }
+        submit(firstPress, mark: true)
     }
 
     func receive(_ message: [String: Any]) {
         if message["arm"] as? Bool == true {
             arm()
+        } else if message["flush"] as? Bool == true {
+            flush()
+            send(Data("flushed\n".utf8))
         } else if let theme = message["theme"] as? String {
             setTheme(theme)
-        } else if let frame = message["frame"] as? [Int] {
-            size = frame
-            closeGuide("Size changed")
-        } else if let serial = message["preview"] as? Int, let jpeg = message["jpeg"] as? String {
-            picture(serial, jpeg: jpeg)
+        } else if let text = message["feedback"] as? String {
+            feedback(text)
+        } else if let state = message["linked"] as? Bool {
+            linked = state
+            mark.isEnabled = state || rect != nil
+        } else if message["sample"] != nil, let dimensions = message["size"] as? [Int] {
+            var next: CGRect?
+            if let box = message["rect"] as? [Double], box.count == 4, box[2] > 0, box[3] > 0 {
+                next = CGRect(x: box[0], y: box[1], width: box[2], height: box[3])
+            }
+            if next != rect || sourceSize != dimensions {
+                if !panels.isEmpty {
+                    flush()
+                    closeGuide("Source moved")
+                }
+                rect = next
+                sourceSize = dimensions
+                mark.isEnabled = linked || next != nil
+            }
         } else if let reply = message["reply"] as? String {
             if expiredReplies > 0 {
                 expiredReplies -= 1
@@ -422,7 +418,7 @@ final class Guide: NSObject {
             pending = nil
             let result: String
             switch reply {
-            case "t": result = "Time saved"
+            case "t": result = "Frame saved"
             case "p" where save == .mark: result = "Mark saved"
             default: result = "Check Marks"
             }

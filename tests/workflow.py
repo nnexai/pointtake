@@ -13,6 +13,7 @@ from PIL import Image
 from playwright.sync_api import sync_playwright
 
 from browser_checks import open_latest, server, wait_for
+from tabs import activate, context_with_helper, sample_page
 
 
 sample = """<!doctype html><title>Walkthrough-Test-4384</title>
@@ -223,16 +224,10 @@ def analyse(take, cues, clicks, replay, shown):
 
 
 def run(root, count):
-    (root / "sample.html").write_text(sample)
     cues = speech(root, count)
     args = [
         "--auto-select-tab-capture-source-by-title=Walkthrough-Test-4384",
-        "--use-fake-device-for-media-stream",
         "--use-file-for-fake-audio-capture=" + str(root / "microphone.wav"),
-        "--disable-background-timer-throttling",
-        "--disable-renderer-backgrounding",
-        "--disable-backgrounding-occluded-windows",
-        "--disable-background-networking",
     ]
     home = root / "library"
     os.environ.pop("WAYLAND_DISPLAY", None)
@@ -246,12 +241,8 @@ def run(root, count):
         os.environ["NIRI_SOCKET"] = str(root / "absent.sock")
         os.environ["PATH"] = str(root) + os.pathsep + os.environ["PATH"]
     with sync_playwright() as pw:
-        browser = pw.chromium.launch(channel="chrome", headless=True, args=args)
-        context = browser.new_context(
-            viewport={"width": 1280, "height": 720}, permissions=["microphone"]
-        )
-        page = context.new_page()
-        page.goto((root / "sample.html").as_uri())
+        context = context_with_helper(pw, root, Path.home() / ".local/opt/pointtake", args)
+        page = sample_page(context, "walkthrough", sample)
         ui = context.new_page()
         ui.set_default_timeout(12000)
         with server(root, installed=True) as url:
@@ -267,54 +258,42 @@ def run(root, count):
                   return stream
                 }
               }
-              document.querySelector('video').addEventListener('click',()=>clicks.push(Date.now()))
             }""")
             ui.click("#record")
             ui.wait_for_selector("#stop:visible")
             assert ui.evaluate(
                 "streams[0].getVideoTracks()[0].getSettings().displaySurface==='browser'"
             )
-            measure = """() => {
-              let v=document.querySelector('video'),b=v.getBoundingClientRect()
-              const w=Math.min(b.width,b.height*v.videoWidth/v.videoHeight)
-              return [b.x+(b.width-w)/2,b.y+b.height/2,w]
-            }"""
-            bounds = ui.evaluate(measure)
-            if shortcut:
-                page.evaluate("() => { window.hits=0; document.onclick=()=>hits++; }")
-                page.bring_to_front()
+            assert ui.is_hidden("#video")
+            activate(context, page)
+            page.wait_for_selector("[popover] canvas")
             for i, (start, *_) in enumerate(cues):
+                point = shortcut and i % 2 == 1
+                if i and not point:
+                    activate(context, page)
+                    page.wait_for_selector("[popover] canvas")
+                x = 240 + 400 * (i % 3)
+                page.mouse.move(x, 360)
                 ui.evaluate(
                     "t=>new Promise(r=>setTimeout(r,t-performance.now()+originMic))",
                     start * 1000,
                 )
-                if shortcut and i % 2 == 0:
-                    page.bring_to_front()
-                    ui.evaluate("clicks.push(Date.now())")
+                ui.evaluate("clicks.push(Date.now())")
+                if point:
                     sp.run([str(Path.home() / ".local/bin/pointtake"), "--mark"],
                            env={**os.environ, "POINTTAKE_HOME": str(home)}, check=True)
-                    assert "Time saved" in (home / "feedback").read_text()
-                    continue
-                if shortcut:
-                    ui.bring_to_front()
-                ui.mouse.click(
-                    bounds[0] + bounds[2] * (240 + 400 * (i % 3)) / 1280, bounds[1]
-                )
+                else:
+                    page.mouse.click(x, 360)
+                wait_for(ui, f"current.marks.length==={i+1}")
             ui.evaluate(
                 "t=>new Promise(r=>setTimeout(r,t-performance.now()+originMic))",
                 count * 5000,
             )
-            if shortcut:
-                assert page.evaluate("hits") == 0
-                ui.bring_to_front()
-                # Model a recovered stream that ends before its last shortcut.
-                ui.evaluate("ms => api(current.id + '/mark', JSON.stringify({ms}))",
-                            count * 5000 + 3000)
+            assert page.evaluate("hits") == 0
+            ui.bring_to_front()
             ui.click("#stop")
             ui.wait_for_selector("#newTake:enabled")
-            if shortcut:
-                ui.wait_for_selector("#export:visible")
-                assert ui.inner_text("#export") == "Resolve saved times"
+            assert ui.inner_text("#export") == "Export locally"
             clicks = ui.evaluate("clicks")
             assert ui.evaluate("streams.every(s=>!s.active)")
             print("record and stop passed", flush=True)
@@ -322,20 +301,6 @@ def run(root, count):
             ui.goto(url)
             open_latest(ui)
             wait_for(ui, 'document.querySelector("video").readyState>=2')
-            if shortcut:
-                ui.click("#export")
-                ui.get_by_text("Skip this time", exact=True).wait_for()
-                ui.keyboard.press("Escape")
-                ui.locator("#marks button").last.click()
-                ui.get_by_text("Skip this time", exact=True).click()
-                wait_for(ui, f"video.controls && current.marks.length === {count}")
-                for i in range(0, count, 2):
-                    ui.locator("#marks button").nth(i).click()
-                    wait_for(ui, 'video.paused && !video.seeking && video.readyState>=2 && !video.controls')
-                    assert not ui.locator(".pin").count()
-                    bounds = ui.evaluate(measure)
-                    ui.mouse.click(bounds[0] + bounds[2] * (240 + 400 * (i % 3)) / 1280, bounds[1])
-                    wait_for(ui, 'video.controls && document.querySelector(".pin")')
             ui.wait_for_selector("#export:visible")
             replay = []
             shown = []
@@ -385,7 +350,7 @@ def run(root, count):
             ui.wait_for_selector("#transcript:visible, #error:visible", timeout=240000)
             assert not ui.locator("#error").is_visible()
             print("restart, replay and export passed", flush=True)
-        browser.close()
+        context.close()
     take = next(home.glob("*/take.webm")).parent
     if engine:
         report = json.loads((take / "export/timeline.json").read_text())

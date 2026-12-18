@@ -16,7 +16,7 @@ def check(root, page):
     copy_app(root)
     for name in ("ffmpeg", "ffprobe"):
         (root / name).symlink_to(shutil.which(name))
-    for name in ("whisper-cli", "ggml-small.bin", "ggml-large-v3-turbo-q5_0.bin"):
+    for name in ("whisper-cli", "ggml-small.bin", "ggml-large-v3-turbo-q5_0.bin", "ggml-silero-v6.2.0.bin"):
         (root / name).symlink_to(installed / name)
     os.environ["POINTTAKE_PARAKEET"] = str(installed.parent / "pointtake-parakeet")
     take = root / "library" / ("a" * 32)
@@ -48,14 +48,13 @@ def check(root, page):
         perform("transcribe", "small")
         expect(page.locator("#saved")).to_contain_text("Whisper small")
         assert page.locator("#speech button").count() and not (take / "export").exists()
-        expect(page.locator("#export")).to_have_text("Resolve saved times")
         page.click("#marks button")
-        page.get_by_text("Skip this time", exact=True).click()
+        expect(page.locator("#marks button")).to_contain_text("Frame")
         expect(page.locator("#export")).to_have_text("Export locally")
         perform("export", "parakeet")
         first = snapshot(take / "export")
         assert json.loads(first["timeline.json"])["engine"] == "small"
-        assert "overview.jpg" in first
+        assert "mark-001.jpg" in first and "scene-01.jpg" in first
         # Simulate the old format where only the export stores speech.
         (take / "transcript-1.json").rename(root / "original.json")
 
@@ -80,7 +79,7 @@ def check(root, page):
         other.wait_for_selector("#transcribe:enabled")
         perform("transcribe", "parakeet")
         expect(page.locator("#saved")).to_contain_text("Parakeet v3")
-        expect(page.locator("#hint")).to_contain_text("New transcript saved")
+        expect(page.locator("#hint")).to_contain_text("New changes")
         other.click("#transcribe")
         expect(other.locator("#error")).to_contain_text("Another window saved changes")
         expect(other.locator("#saved")).to_contain_text("Parakeet v3")
@@ -103,6 +102,8 @@ def check(root, page):
         second = snapshot(take / "export-2")
         report = json.loads(second["timeline.json"])
         assert report["engine"] == report["requested_engine"] == "turbo"
+        for row in report["segments"]:
+            row["marks"] = []
         assert report["segments"] == json.loads((take / "transcript-2.json").read_text())["segments"]
         expect(page.locator("#openExport")).to_contain_text("export-2")
         # Only break the temporary links. Exercise real small fallback and total failure.

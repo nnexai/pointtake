@@ -44,7 +44,7 @@ def wait_for(page, condition):
 
 def copy_app(root):
     source = Path(__file__).resolve().parents[1]
-    for name in ("pointtake.py", "pointer.py", "media.py", "workspace.py", "controls.py"):
+    for name in ("pointtake.py", "pointer.py", "media.py", "workspace.py", "controls.py", "annotations.py", "native.py", "linux_capture.py"):
         shutil.copy(source / name, root)
     shutil.copytree(source / "web", root / "web")
 

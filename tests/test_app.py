@@ -156,34 +156,69 @@ class LocalServerTests(unittest.TestCase):
             self.request(path, "[640,480]", 404)
             ipc.assert_not_called()
 
-    def test_preview_answers_only_the_current_request_and_never_touches_disk(self):
+    def test_never_relay_captured_images_to_the_live_guide(self):
         take = json.loads(self.request("/test/new", b"window"))
-        other = json.loads(self.request("/test/new", b"browser"))
         path = "/test/" + take["id"] + "/"
-        panel = Mock(requested=3)
+        panel = Mock()
         with patch.dict(app.pointer.panels, {take["id"]: panel}):
             self.request(path + "preview/3", b"frame", 403, Origin="http://example.org")
-            self.request(path + "preview/3", b"", 413, **{"Content-Length": str(4 * 1024**2)})
-            self.request("/test/" + other["id"] + "/preview/3", b"unrelated")
-            self.request(path + "preview/2", b"late")
+            self.request(path + "preview/3", b"frame", 404)
             panel.send.assert_not_called()
-            self.request(path + "preview/3", b"frame")
-            self.request(path + "preview/3", b"duplicate")
-            panel.send.assert_called_once()
-            self.assertEqual(json.loads(panel.send.call_args.args[0]), {"preview": 3, "jpeg": "ZnJhbWU="})
-            self.request(path + "release", take["owner"])
-            self.request(path + "preview/3", b"after", 409)
         self.assertEqual([p.name for p in (self.root / take["id"]).iterdir()], ["info.json"])
-        self.assertEqual(app.load(self.root / take["id"])["marks"], [])
 
-    def test_timestamp_requires_placement_at_original_time_before_export(self):
+    def test_tab_pointer_changes_require_an_active_tab_and_valid_samples(self):
+        take = json.loads(self.request("/test/new", b"browser"))
+        path = "/test/" + take["id"] + "/"
+        other = json.loads(self.request("/test/new", b"window"))
+        self.request("/test/" + other["id"] + "/cursor", "[[10,0,1]]", 409)
+        for invalid in ("[]", "[[-1]]", "[[true]]", "[[0,0]]", "[[0,2,1]]", "null"):
+            self.request(path + "cursor", invalid, 400)
+        self.request(path + "link", "true")
+        self.request(path + "cursor", "[[10,0,1],[30]]")
+        self.request(path + "release", take["owner"])
+        self.assertNotIn(take["id"], app.pointer.linked)
+        self.request(path + "cursor", "[[40]]", 409)
+        self.assertEqual(json.loads(self.request(path + "pointer")), [[10, 0, 1], [30]])
+
+    def test_annotate_any_frame_rejects_stale_edits_and_preserves_old_exports(self):
+        folder, path = self.replay([{"ms": 100, "kind": "frame"}])
+        dest = folder / "export"
+        dest.mkdir()
+        (dest / "timeline.json").write_text('{"segments":[],"marks":[]}')
+        drawing = dict(ms=50, x=0, y=1, strokes=[[[0, 1, 0], [.2, .4, 10]]])
+        payload = json.dumps(dict(mark=drawing, edit=0))
+        with patch.object(media, "duration", return_value=200):
+            self.request(path + "annotate", json.dumps(dict(mark=dict(drawing, ms=220), edit=0)), 400)
+            result = json.loads(self.request(path + "annotate", payload))
+            self.request(path + "annotate", payload, 400)
+        self.assertEqual(result["marks"], [drawing, {"ms": 100, "kind": "frame"}])
+        self.assertEqual(result["edit"], 1)
+        self.assertEqual(media.saved(folder)["revision"], "0/1/1")
+        self.assertFalse(media.saved(folder)["export_current"])
+        self.assertEqual(json.loads((dest / "timeline.json").read_text())["marks"], [])
+
+    def test_screen_capture_kit_original_remains_mp4(self):
+        folder = self.root / ("a" * 32)
+        folder.mkdir()
+        app.save(folder, {"created": 1, "marks": []})
+        (folder / "stream.mp4").write_bytes(b"sample")
+        with patch.object(media, "ffmpeg", side_effect=lambda *args: args[-1].write_bytes(b"indexed")):
+            media.finalize(folder)
+        self.assertTrue(app.describe(folder)["ready"])
+        self.assertEqual(app.describe(folder)["video"], "take.mp4")
+        self.assertEqual(self.request("/test/" + folder.name + "/take.mp4"), b"indexed")
+        self.assertFalse((folder / "stream.mp4").exists())
+
+    def test_legacy_time_exports_without_repair_and_can_still_be_refined(self):
         take = json.loads(self.request("/test/new", b""))
         path = "/test/" + take["id"] + "/"
         self.request(path + "mark", '{"ms":123}')
         placement = {"index": 0, "ms": 123, "x": .5, "y": .7}
         self.request(path + "place", json.dumps(placement), 400)
         (self.root / take["id"] / "take.webm").touch()
-        self.request(path + "export", "small", 400)
+        with patch.object(media, "export") as export:
+            self.request(path + "export", "small")
+            self.assertEqual(export.call_args.args[1], [{"ms": 123, "kind": "frame"}])
         for bad in [{"ms": 124}, {"index": -1}, {"index": True}, {"x": 2}]:
             self.request(path + "place", json.dumps({**placement, **bad}), 400)
         result = json.loads(self.request(path + "place", json.dumps(placement)))
@@ -293,7 +328,9 @@ class LocalServerTests(unittest.TestCase):
         self.assertEqual(result["speech"]["segments"], [row])
         self.assertEqual(result["revision"], "1/0")
         self.assertTrue(app.describe(folder)["transcribed"])
-        self.request(path + "export", json.dumps(dict(engine="small", revision="1/0")), 400)
+        with patch.object(media, "export") as export:
+            self.request(path + "export", json.dumps(dict(engine="small", revision="1/0")))
+            self.assertEqual(export.call_args.args[1], [{"ms": 100, "kind": "frame"}])
         self.request(path + "trash", "")
         self.request(path + "restore", "")
         self.assertEqual(json.loads(self.request(path + "transcript")), result)

@@ -1,5 +1,6 @@
 """Optional isolated Chrome smoke check. No real capture, viewer or transcription."""
 import json
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -12,6 +13,7 @@ from browser_checks import copy_app, files, open_latest, server, wait_for
 
 def check(root, page):
     copy_app(root)
+    (root / "ffprobe").symlink_to(shutil.which("ffprobe"))
     opener = root / ("open" if sys.platform == "darwin" else "xdg-open")
     opener.write_text('#!/bin/sh\necho "${1##*/}" >> "$POINTTAKE_HOME/opened"\n')
     opener.chmod(0o700)
@@ -27,33 +29,36 @@ def check(root, page):
         take = home / ("1" * 32)
         take.mkdir()
         (take / "info.json").write_text(json.dumps({
-            "created": 1700000000000, "marks": [{"ms": 250}, {"ms": 1300}]}))
+            "created": 1700000000000, "marks": [{"ms": 250}, {"ms": 860}]}))
         subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=s=320x180",
                         "-t", "1", "-c:v", "libvpx", take / "take.webm"], check=True)
         page.reload()
         open_latest(page)
-        # A saved time must remain placeable after a library move.
-        expect(page.locator("#marks button").first).to_contain_text("Place")
-        expect(page.locator("#export")).to_have_text("Resolve saved times")
+        # Legacy cues already represent complete frames. Add a new mark at
+        # an entirely different moment after trash and restore.
+        expect(page.locator("#marks button").first).to_contain_text("Frame")
+        expect(page.locator("#export")).to_have_text("Export locally")
         files(page)
         page.click("#remove")
         page.click("#move")
         page.click("#undo")
-        expect(page.locator("#marks button").first).to_contain_text("Place")
-        wait_for(page, "document.querySelector('video').readyState >= 2")
-        page.locator("#marks button").last.click()
-        page.get_by_text("Skip this time", exact=True).click()
-        expect(page.locator("#library option:checked")).to_contain_text("1 mark ·")
-        page.click("#export")
-        wait_for(page, """() => {
-          const v = document.querySelector('video')
-          return v.paused && !v.seeking && !v.controls && v.readyState >= 2
-        }""")
-        page.click("#video")
-        expect(page.locator("#export")).to_have_text("Export locally")
-        mark, = json.loads((take / "info.json").read_text())["marks"]
-        assert mark["ms"] == 250 and abs(mark["x"] - .5) < .01 and abs(mark["y"] - .5) < .01
-        page.click("#marks button")
+        expect(page.locator("#marks button").first).to_contain_text("Frame")
+        page.wait_for_selector("#thumbnails canvas")
+        page.locator("#marks button").first.click()
+        wait_for(page, "video.paused && !video.seeking && video.controls && video.readyState >= 2")
+        assert abs(page.evaluate("video.currentTime") - .25) < .002
+        page.locator("#scrub").evaluate("el => {el.value=550; el.dispatchEvent(new Event('input'))}")
+        wait_for(page, "!video.seeking && Math.abs(video.currentTime-.55)<.002")
+        page.click("#addMark")
+        page.keyboard.press("Escape")
+        expect(page.locator("#ink")).to_be_hidden()
+        page.click("#addMark")
+        page.click("#ink")
+        expect(page.locator("#library option:checked")).to_contain_text("3 marks")
+        before, mark, after = json.loads((take / "info.json").read_text())["marks"]
+        assert before == {"ms": 250} and after == {"ms": 860}
+        assert mark["ms"] == 550 and abs(mark["x"] - .5) < .01 and abs(mark["y"] - .5) < .01
+        page.locator("#marks button").nth(1).click()
         page.wait_for_selector(".pin")
         files(page)
         page.click("#original")

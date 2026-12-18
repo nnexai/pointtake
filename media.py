@@ -11,6 +11,8 @@ import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+import annotations
+
 APP = Path(__file__).resolve().parent
 
 
@@ -23,16 +25,37 @@ def ffmpeg(*args):
     run("ffmpeg", "-nostdin", "-v", "error", "-y", *args)
 
 
+def recording(folder):
+    """Use the original codecs from the recording backend."""
+    path = folder / "take.mp4"
+    if not path.is_file():
+        path = folder / "take.webm"
+    if path.is_symlink():
+        raise FileNotFoundError
+    return path
+
+
+def unfinished(folder):
+    movie = folder / "stream.mp4"
+    return movie if movie.is_file() else folder / "stream.part"
+
+
 def finalize(folder):
     # MediaRecorder streams have no seek index. Remux without transcoding.
-    source = folder / "stream.part"
+    source = unfinished(folder)
+    if source.is_symlink():
+        raise FileNotFoundError
     with TemporaryDirectory(dir=folder) as temp:
-        target = Path(temp) / "indexed.webm"
-        ffmpeg("-i", source, "-map", "0:v:0", "-map", "0:a:0", "-c", "copy", target)
-        target.replace(folder / "take.webm")
+        mp4 = source.suffix == ".mp4"
+        target = Path(temp) / ("take.mp4" if mp4 else "take.webm")
+        options = ["-movflags", "+faststart"] if mp4 else []
+        ffmpeg("-i", source, "-map", "0:v:0", "-map", "0:a:0", "-c", "copy", *options, target)
+        target.replace(folder / target.name)
     source.unlink()
 
 
+VAD = "ggml-silero-v6.2.0.bin"
+VAD_SHA256 = "2aa269b785eeb53a82983a20501ddf7c1d9c48e33ab63a41391ac6c9f7fb6987"
 TURBO = "ggml-large-v3-turbo-q5_0.bin"
 TURBO_SHA256 = "394221709cd5ad1f40c46e6031ca61bce88931e6e088c188294c6d5a55ffa7e2"
 
@@ -54,12 +77,16 @@ def engines():
     return {"choices": choices, "default": default}
 
 
-def verify_turbo(path):
+def digest_of(path):
     digest = hashlib.sha256()
     with path.open("rb") as stream:
         for block in iter(lambda: stream.read(1024 * 1024), b""):
             digest.update(block)
-    if digest.hexdigest() != TURBO_SHA256:
+    return digest.hexdigest()
+
+
+def verify_turbo(path):
+    if digest_of(path) != TURBO_SHA256:
         raise ValueError("Turbo checksum mismatch")
 
 
@@ -80,9 +107,22 @@ def validate(rows):
 
 
 def whisper(wav, temp, model):
-    run(APP / "whisper-cli", "-m", model, "-l", "auto",
-        "-ml", "56", "-sow", "-oj", "-of", temp / "speech", "-f", wav)
-    raw = json.loads((temp / "speech.json").read_text())
+    command = [APP / "whisper-cli", "-m", model, "-l", "auto", "-ml", "56",
+               "-sow", "-oj", "-of", temp / "speech", "-f", wav]
+    # Let whisper.cpp retain the clock mapping while skipping long pauses.
+    # This avoids repeated speech and coarse timestamps over silent UI work.
+    vad = APP / VAD
+    output = temp / "speech.json"
+    if vad.is_file() and digest_of(vad) == VAD_SHA256:
+        try:
+            run(*command, "--vad", "-vm", vad, "-vsd", "580", "-vp", "180", "-vo", "0")
+        except subprocess.CalledProcessError:
+            output.unlink(missing_ok=True)
+        if not output.is_file():  # An older Homebrew CLI may lack VAD.
+            run(*command)
+    else:
+        run(*command)
+    raw = json.loads(output.read_text())
     if not isinstance(raw["transcription"], list):
         raise ValueError
     rows = [{"start_ms": row["offsets"]["from"], "end_ms": row["offsets"]["to"],
@@ -120,11 +160,20 @@ def timestamp(ms):
     return f"{minutes:02}:{rest / 1000:06.3f}"
 
 
+def duration(video):
+    value = run("ffprobe", "-v", "error", "-show_entries", "format=duration",
+                "-of", "csv=p=0", video)
+    return round(float(value) * 1000)
+
+
 def frame_times(video):
     # CSV can append side data such as Matroska BlockAdditional to each PTS.
     pts = run("ffprobe", "-v", "error", "-select_streams", "v:0",
               "-show_entries", "packet=pts_time", "-of", "default=nw=1:nk=1", video)
-    return sorted(round(float(p) * 1000) for p in pts.splitlines() if p)
+    times = sorted(round(float(p) * 1000) for p in pts.splitlines() if p and p != b"N/A")
+    if not times:
+        raise ValueError("Recording contains no video frames")
+    return times
 
 
 def select_frame(times, ms):
@@ -132,16 +181,23 @@ def select_frame(times, ms):
     return times[max(0, bisect.bisect_right(times, ms) - 1)]
 
 
-def screenshot(video, path, ms, mark):
-    args = []
-    if mark:
-        x, y = mark["x"], mark["y"]
-        # Concentric contrasting outlines leave the target itself readable.
-        boxes = [f"drawbox=x=iw*{x}-{r}:y=ih*{y}-{r}:w={2*r}:h={2*r}:c={c}:t={t}"
-                 for r, c, t in [(21, "black", 6), (20, "0xffca28", 4)]]
-        args = ["-vf", ",".join(boxes)]
-    ffmpeg("-ss", str(max(0, ms - 1) / 1000), "-i", video, *args,
-           "-frames:v", "1", "-q:v", "2", path)
+def screenshot(video, path, ms, mark=None):
+    """Seek to a real presentation timestamp. Ink is a separate, optional layer."""
+    args = ("-ss", str(max(0, ms - 1) / 1000), "-i", video, "-frames:v", "1")
+    if not mark:
+        ffmpeg(*args, "-q:v", "2", path)
+    else:
+        frame = run("ffmpeg", "-nostdin", "-v", "error", *args, "-vcodec", "ppm",
+                    "-f", "image2pipe", "-")
+        header, dims, maxval, rgb = frame.split(b"\n", 3)
+        w, h = map(int, dims.split())
+        if header != b"P6" or maxval != b"255" or len(rgb) != w*h*3:
+            raise ValueError("Invalid picture")
+        pixels = bytearray(rgb)
+        annotations.draw(pixels, w, h, mark if isinstance(mark, list) else [mark])
+        subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24",
+                        "-s", f"{w}x{h}", "-i", "pipe:0", "-frames:v", "1", "-q:v", "2", path],
+                       input=pixels, stderr=subprocess.DEVNULL, check=True)
     if not path.is_file():
         raise ValueError("Missing video frame")
 
@@ -166,14 +222,30 @@ def link_marks(rows, marks):
                 mark["segment"] = index + 1
 
 
-def write_report(dest, rows, marks, overview, engine="small", requested="small", transcript_version=0):
+def write_report(dest, rows, marks, overview, engine="small", requested="small", transcript_version=0,
+                 *, edit=0, scenes=(), track=(), take=None):
     report = {"segments": rows, "marks": marks, "overview": overview,
               "engine": engine, "requested_engine": requested, "transcript_version": transcript_version}
+    if edit:
+        report["edit"] = edit
+    if scenes:
+        report["scenes"] = scenes
+    if track:
+        report["pointer"] = track
+    if take:
+        report["take"] = take
     (dest / "timeline.json").write_text(json.dumps(report, indent=2, ensure_ascii=False))
     lines = ["# Walkthrough", "", "## Speech", ""]
 
+    if take:
+        lines[2:2] = [f"Local recording `{take}`. Use `pointtake frame {take} --at MM:SS` "
+                      f"or `pointtake clip {take} --from MM:SS --to MM:SS` to inspect any moment.", ""]
+    if scenes:
+        lines[2:2] = ["## Visual timeline", "",
+                      " · ".join(f"[{timestamp(s['frame_ms'])}]({s['image']})" for s in scenes), ""]
+
     def label(mark):
-        return ("Frame" if mark.get("kind") == "frame" else "Mark") + f" {mark['id']}"
+        return ("Frame" if mark.get("kind") == "frame" else "Drawing" if "strokes" in mark else "Mark") + f" {mark['id']}"
 
     for i, row in enumerate(rows, 1):
         links = " ".join(f"[{label(marks[n-1])}]({marks[n-1]['image']})" for n in row["marks"])
@@ -226,9 +298,21 @@ def export_name(number):
     return "export" if number == 1 else f"export-{number}"
 
 
+def edit_number(folder):
+    info = folder / "info.json"
+    if not info.is_file():
+        return 0
+    return json.loads(info.read_text()).get("edit", 0)
+
+
+def revision(folder, version, exported):
+    edit = edit_number(folder)
+    return f"{version}/{exported}" + (f"/{edit}" if edit else "")
+
+
 def saved(folder):
     version, exported = versions(folder)
-    state = {"revision": f"{version}/{exported}", "latest": export_name(exported) if exported else None,
+    state = {"revision": revision(folder, version, exported), "latest": export_name(exported) if exported else None,
              "speech": None}
     if not version and not exported:
         return state
@@ -249,7 +333,7 @@ def saved(folder):
     except (FileNotFoundError, ValueError, KeyError, TypeError):
         state["unreadable"] = True
     if exported and state["speech"]:
-        state["export_current"] = not version
+        state["export_current"] = not version and not edit_number(folder)
         if version:
             # An earlier export is an independent snapshot. Its absence or
             # damage must never prevent access to a good standalone transcript.
@@ -259,7 +343,8 @@ def saved(folder):
                     report = json.loads(timeline.read_text())
                     # A missing standalone file can cause its number to be reused.
                     # Compare speech too, ignoring links added during export.
-                    if report.get("transcript_version") == version:
+                    if (report.get("transcript_version") == version
+                            and report.get("edit", 0) == edit_number(folder)):
                         for row in report["segments"]:
                             row["marks"] = []
                         state["export_current"] = all(
@@ -273,7 +358,7 @@ def recognize(folder, requested):
     version, _ = versions(folder)
     with TemporaryDirectory(dir=folder) as tmp:
         temp = Path(tmp)
-        rows, engine = transcribe(folder / "take.webm", temp, requested)
+        rows, engine = transcribe(recording(folder), temp, requested)
         validate(rows)
         if engine not in (requested, "small"):
             raise ValueError
@@ -287,13 +372,28 @@ def recognize(folder, requested):
         return speech
 
 
+def storyboard(video, times, dest, limit=8):
+    """Cover the full take, even long intervals without marks or speech."""
+    if len(times) < 3 or times[-1] < 1000:
+        return []
+    count = min(limit, max(2, 1 + times[-1] // 5000))
+    chosen = sorted({select_frame(times, times[-1] * (i + .5) / count) for i in range(count)})
+    scenes = []
+    for i, ms in enumerate(chosen, 1):
+        name = f"scene-{i:02}.jpg"
+        ffmpeg("-ss", str(max(0, ms - 1) / 1000), "-i", video, "-vf",
+               "scale='min(720,iw)':-2", "-frames:v", "1", "-q:v", "3", dest / name)
+        scenes.append({"frame_ms": ms, "image": name})
+    return scenes
+
+
 def export(folder, marks, requested):
     state = saved(folder)
     if state.get("unreadable"):
         raise ValueError
     speech = state["speech"] or recognize(folder, requested)
     rows = speech["segments"]
-    video = folder / "take.webm"
+    video = recording(folder)
     with TemporaryDirectory(dir=folder) as tmp:
         temp = Path(tmp)
         times = frame_times(video)
@@ -310,6 +410,8 @@ def export(folder, marks, requested):
             overview = {"image": "overview.jpg", "frame_ms": ms}
             screenshot(video, dest / overview["image"], ms, None)
         version, exported = versions(folder)
-        write_report(dest, rows, marks, overview, speech["engine"], speech["requested_engine"], version)
+        scenes = storyboard(video, times, dest)
+        write_report(dest, rows, marks, overview, speech["engine"], speech["requested_engine"], version,
+                     edit=edit_number(folder), scenes=scenes, track=annotations.read_track(folder), take=folder.name)
         target = folder / export_name(exported + 1)
         rename_new(dest, target)

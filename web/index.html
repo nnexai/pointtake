@@ -7,6 +7,9 @@
   <link rel="icon" href="/icon.svg">
   <link rel="stylesheet" href="/style.css">
   <script defer src="/app.js"></script>
+  <script defer src="/ink.js"></script>
+  <script defer src="/review.js"></script>
+  <script defer src="/tab.js"></script>
   <script defer src="/capture.js"></script>
 </head>
 <body>
@@ -19,7 +22,8 @@
     <button id="newTake" class="primary" hidden>New recording</button>
     <div id="liveTools" hidden>
       <button id="float" hidden>Float controls</button>
-      <button id="saveTime" title="Place this mark later in replay">Save time</button>
+      <button id="drawLive" hidden>Mark or draw</button>
+      <button id="saveTime" title="Keep this moment without selecting a target">Save frame</button>
       <button id="stop" class="stop">Stop &amp; save</button>
     </div>
   </header>
@@ -35,7 +39,7 @@
       <div id="sources">
         <button id="record" data-surface="browser" disabled>
           <svg aria-hidden="true" viewBox="0 0 24 24"><rect x="2" y="3" width="20" height="18" rx="3"/><path d="M2 9h20M6 6h.01M9 6h.01M6 13h12M6 17h7"/></svg>
-          <span>Web page<small>One Chrome tab, without the browser toolbar.</small></span>
+          <span>Web page<small>One Chrome tab. Use the tab helper to point and draw.</small></span>
         </button>
         <button data-surface="window" disabled>
           <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M6 16H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2v3"/><rect x="6" y="8" width="16" height="13" rx="2"/><path d="M6 12h16"/></svg>
@@ -46,6 +50,14 @@
           <span>Entire screen<small>Switch between apps. Everything visible is recorded.</small></span>
         </button>
       </div>
+      <details id="setup">
+        <summary>Point and draw in a Chrome tab</summary>
+        <p>In Chrome’s Extensions page, enable Developer mode, choose Load unpacked and select
+          <code>~/.local/opt/pointtake/web/tab-helper</code>. Pin Pointtake. After sharing an HTTPS tab,
+          click its extension icon to link it and start marking.</p>
+        <p>For a whole browser window, choose App window with system capture. No extension is needed.</p>
+      </details>
+      <label id="desktopOption" hidden><input type="checkbox" id="desktop" checked> Use system capture for windows and screens</label>
       <label id="parkOption" hidden><input type="checkbox" id="park" checked> Move Pointtake aside when the floating bar is ready</label>
       <p id="privacy">
         <svg aria-hidden="true" viewBox="0 0 24 24"><rect x="5" y="10" width="14" height="11" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3M12 14v3"/></svg>
@@ -58,7 +70,6 @@
       <meter id="meter" aria-label="Microphone level" min="0" max="1" hidden></meter>
       <span id="clock"></span>
       <span id="size"></span>
-      <button id="togglePreview" hidden>Hide preview</button>
       <button id="aside" hidden>Move recorder aside</button>
       <span id="asideHelp" role="status" hidden></span>
     </div>
@@ -72,7 +83,7 @@
         </div>
         <div id="stage">
           <div id="shield" hidden>
-            <h2>Preview hidden</h2>
+            <h2>Recording in the background</h2>
             <p id="shieldHint"></p>
           </div>
           <div id="unfinished" hidden>
@@ -81,11 +92,27 @@
           </div>
           <video id="video" playsinline controlslist="nofullscreen" disablepictureinpicture hidden></video>
           <div id="overlay"></div>
+          <div id="playhead" hidden></div>
+          <canvas id="ink" hidden></canvas>
+        </div>
+        <div id="review" hidden>
+          <div id="timeline">
+            <div id="thumbnails" aria-hidden="true"></div>
+            <div id="ticks" aria-hidden="true"></div>
+            <input id="scrub" type="range" min="0" max="1" step="1" value="0" aria-label="Seek through recording">
+          </div>
+          <div class="bar">
+            <div id="steps" hidden>
+              <button id="backFrame" aria-label="Previous frame" title="Previous frame (,)"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M5 5v14M19 5 9 12l10 7z"/></svg></button>
+              <button id="nextFrame" aria-label="Next frame" title="Next frame (.)"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M19 5v14M5 5l10 7-10 7z"/></svg></button>
+            </div>
+            <button id="addMark" aria-pressed="false">Mark or draw</button>
+            <label id="trackOption" hidden><input type="checkbox" id="showTrack" checked> Pointer</label>
+            <span id="moment"></span>
+          </div>
         </div>
         <div class="bar">
           <span id="hint"></span>
-          <button id="whole" hidden>Use whole frame</button>
-          <button id="skip" hidden>Skip this time</button>
           <button id="recover" hidden>Recover recording</button>
           <button id="openExport" hidden>
             <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M20 13v5a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h5m3 0h6v6m0-6-10 10"/></svg><span id="exportLabel">Open export folder</span>

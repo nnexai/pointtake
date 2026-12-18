@@ -16,7 +16,9 @@ from collections import defaultdict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+import annotations
 import media
+import native
 import pointer
 import workspace
 
@@ -26,6 +28,8 @@ LOCKS = defaultdict(threading.Lock)
 PROCESSING = threading.Lock()
 # The process owns server.lock for its lifetime. A restart releases orphaned takes.
 ACTIVE = {}
+DESKTOP = {}
+DESKTOP_LOCK = threading.Lock()
 ID = r"[a-f0-9]{32}"
 
 
@@ -46,12 +50,12 @@ def is_take(folder):
 
 def describe(folder):
     info = load(folder)
-    video = folder / "take.webm"
-    ready = video.is_file()
-    media_file = video if ready else folder / "stream.part"
+    video = media.recording(folder)
+    ready = video.is_file() and not video.is_symlink()
+    media_file = video if ready else media.unfinished(folder)
     transcript, exported = media.versions(folder)
-    return dict(info, id=folder.name, ready=ready, active=folder in ACTIVE,
-                location=str(folder),
+    return dict(info, id=folder.name, ready=ready, video=video.name, active=folder in ACTIVE,
+                location=str(folder), pointer=(folder / 'pointer.jsonl').is_file(),
                 size=media_file.stat().st_size if media_file.is_file() else 0,
                 transcribed=bool(transcript), exported=bool(exported))
 
@@ -113,10 +117,7 @@ def open_local(path):
         threading.Thread(target=process.wait, daemon=True).start()
 
 
-def valid_mark(m):
-    return (isinstance(m, dict) and set(m) in ({"ms"}, {"ms", "x", "y"})
-            and type(m["ms"]) is int and 0 <= m["ms"] < 2**53
-            and all(type(m[k]) in (int, float) and 0 <= m[k] <= 1 for k in m.keys() - {"ms"}))
+valid_mark = annotations.valid
 
 
 def byte_range(header, size):
@@ -137,8 +138,21 @@ def byte_range(header, size):
 def change(folder, action, body):
     if action == "folder":
         open_local(folder)
-    elif (folder / "take.webm").exists():
-        if action in ("place", "frame", "skip") and not media.versions(folder)[1]:
+    elif media.recording(folder).is_file():
+        if action == "annotate":
+            data = load(folder)
+            message = json.loads(body)
+            if (not isinstance(message, dict) or type(message.get("edit")) is not int
+                    or message["edit"] != data.get("edit", 0)):
+                raise ValueError
+            mark = message.get("mark")
+            if not valid_mark(mark) or "x" not in mark or mark["ms"] > media.duration(media.recording(folder)):
+                raise ValueError
+            data["marks"].append(mark)
+            data["marks"].sort(key=lambda m: m["ms"])
+            data["edit"] = message["edit"] + 1
+            save(folder, data)
+        elif action in ("place", "frame", "skip") and not media.versions(folder)[1]:
             placement = json.loads(body)
             if not isinstance(placement, dict):
                 raise ValueError
@@ -162,7 +176,7 @@ def change(folder, action, body):
                 raise ValueError
             open_local(folder / media.export_name(latest) if latest else folder)
         elif action == "original":
-            open_local(folder / "take.webm")
+            open_local(media.recording(folder))
         else:
             raise ValueError
     elif action == "chunk" and body:
@@ -247,7 +261,7 @@ class Handler(BaseHTTPRequestHandler):
             if not lock.acquire(blocking=False):
                 return self.reply({}, 409)
             try:
-                if not is_take(folder) or not (folder / "take.webm").is_file():
+                if not is_take(folder) or not media.recording(folder).is_file():
                     return self.reply({}, 404)
                 version, exported = media.versions(folder)
                 if action == "export" and not body.startswith(b"{"):
@@ -259,7 +273,7 @@ class Handler(BaseHTTPRequestHandler):
                     options = json.loads(body)
                     if not isinstance(options, dict):
                         raise ValueError
-                    if options.get("revision") != f"{version}/{exported}":
+                    if options.get("revision") != media.revision(folder, version, exported):
                         return self.reply({}, 412)
                     requested = options.get("engine")
                 if requested not in ("small", "turbo", "parakeet"):
@@ -268,8 +282,9 @@ class Handler(BaseHTTPRequestHandler):
                     media.recognize(folder, requested)
                 else:
                     marks = load(folder)["marks"]
-                    if any("x" not in m and m.get("kind") != "frame" for m in marks):
-                        raise ValueError
+                    for mark in marks:
+                        if "x" not in mark:
+                            mark["kind"] = "frame"
                     media.export(folder, marks, requested)
                 result = describe(folder)
             finally:
@@ -278,23 +293,83 @@ class Handler(BaseHTTPRequestHandler):
             PROCESSING.release()
         self.reply(result)
 
+    def record_desktop(self, surface):
+        if not native.command() or not DESKTOP_LOCK.acquire(blocking=False):
+            return self.reply({}, 409)
+        folder = ROOT / uuid.uuid4().hex
+
+        def send(message):
+            if "started" in message:
+                message["owner"] = ACTIVE[folder]
+            self.wfile.write(json.dumps(message).encode() + b"\n")
+
+        def append(mark):
+            with LOCKS[folder]:
+                data = load(folder)
+                data["marks"].append(mark)
+                save(folder, data)
+
+        try:
+            if ACTIVE:
+                return self.reply({}, 409)
+            folder.mkdir(mode=0o700)
+            session = native.Session(folder, surface, send, append, self.connection)
+            ACTIVE[folder] = secrets.token_urlsafe(24)
+            DESKTOP[folder] = session
+            save(folder, dict(created=int(time.time()*1000), marks=[], surface=surface, native=True))
+            self.send_response(200)
+            self.send_header("Content-Type", "application/x-ndjson")
+            self.end_headers()
+            try:
+                session.run()
+            except (OSError, KeyError, TypeError, ValueError, subprocess.SubprocessError):
+                session.error = "Recording stopped unexpectedly. Check the system recorder."
+            with LOCKS[folder]:
+                if media.unfinished(folder).is_file():
+                    try:
+                        media.finalize(folder)
+                    except (OSError, ValueError, subprocess.SubprocessError):
+                        session.error = "Saving interrupted. Try recovering this recording."
+                elif not session.started:
+                    # Only remove the empty take we just created after a cancelled picker.
+                    (folder / "info.json").unlink(missing_ok=True)
+                    folder.rmdir()
+                else:
+                    session.error = session.error or "Recording stopped before video was saved."
+                ACTIVE.pop(folder, None)
+                DESKTOP.pop(folder, None)
+            send(dict(finished=folder.name if is_take(folder) else None,
+                      error=session.error, cancelled=session.cancelled))
+        finally:
+            DESKTOP.pop(folder, None)
+            ACTIVE.pop(folder, None)
+            DESKTOP_LOCK.release()
+
     def handle_request(self):
         post = self.command == "POST"
         if self.headers.get("Host") != self.server.host or (
                 post and self.headers.get("Origin") != "http://" + self.server.host):
             return self.reply({}, 403)
-        if not post and self.path in ("/", "/style.css", "/app.js", "/capture.js", "/icon.svg"):
-            return self.serve_file(WEB / (self.path[1:] or "index.html"))
+        if not post and self.path in ("/", "/style.css", "/app.js", "/tab.js", "/ink.js", "/review.js", "/capture.js", "/icon.svg"):
+            return self.serve_file(WEB / ("tab-helper/ink.js" if self.path == "/ink.js" else self.path[1:] or "index.html"))
         if not self.path.startswith(self.server.prefix):
             return self.reply({}, 403)
         path = self.path[len(self.server.prefix):]
         if not post:
+            if path == "desktop":
+                return self.reply(bool(native.command()))
+            match = re.fullmatch(f"({ID})/(pointer|frames)", path)
+            if match and is_take(ROOT / match[1]):
+                folder = ROOT / match[1]
+                if match[2] == "pointer":
+                    return self.reply(annotations.read_track(folder))
+                video = media.recording(folder)
+                if video.is_file():
+                    return self.reply(media.frame_times(video))
             if path == "engines":
                 return self.reply(media.engines())
             if path == "binding":
                 return self.reply(pointer.instructions())
-            if path == "shortcut":
-                return self.reply(pointer.available())
             if path == "workspace":
                 return self.reply(workspace.supported())
             if path == "theme":
@@ -307,29 +382,43 @@ class Handler(BaseHTTPRequestHandler):
             match = re.fullmatch(f"({ID})/transcript", path)
             if match and is_take(ROOT / match[1]):
                 return self.reply(media.saved(ROOT / match[1]))
-            match = re.fullmatch(f"({ID})/(take[.]webm|export/timeline[.]json)", path)
+            match = re.fullmatch(f"({ID})/(take[.](?:webm|mp4)|export/timeline[.]json)", path)
             if match and is_take(ROOT / match[1]):
-                return self.serve_file(ROOT / match[1] / match[2])
+                path = ROOT / match[1] / match[2]
+                if not path.is_symlink() and not path.parent.is_symlink():
+                    return self.serve_file(path)
         else:
             size = int(self.headers.get("Content-Length", 0))
-            preview = re.fullmatch(f"({ID})/preview/([1-9][0-9]{{0,15}})", path)
-            if not 0 <= size <= (3 if preview else 64) * 1024**2:
+            if not 0 <= size <= 64 * 1024**2:
                 return self.reply({}, 413)
             body = self.rfile.read(size)
             if len(body) != size:
                 raise ValueError
-            if preview:
-                if ROOT / preview[1] not in ACTIVE:
-                    return self.reply({}, 409)
-                pointer.preview(preview[1], int(preview[2]), body)
-                return self.reply({})
             if path == "start-key" and sys.platform == "darwin":
                 if ACTIVE:
                     return self.reply({}, 409)
                 subprocess.run([str(Path(__file__).resolve().parent / "pointtake-start-key")],
                                check=True, timeout=2, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                 return self.reply({})
+            if path in ("desktop/window", "desktop/monitor"):
+                return self.record_desktop(path.split("/")[1])
+            match = re.fullmatch(f"({ID})/desktop/(stop|arm|frame)", path)
+            if match:
+                session = DESKTOP.get(ROOT / match[1])
+                if not session or not session.started:
+                    return self.reply({}, 409)
+                if match[2] == "stop":
+                    session.stopping = True
+                elif match[2] == "arm":
+                    if not session.panel_ready or not session.panel_send(arm=True):
+                        return self.reply({}, 409)
+                else:
+                    # Serialize all saves and socket writes on the recording thread.
+                    session.frames.append(time.time() * 1000)
+                return self.reply({})
             if path == "new":
+                if DESKTOP_LOCK.locked():
+                    return self.reply({}, 409)
                 info = {"created": int(time.time() * 1000), "marks": []}
                 # Keep only the surface kind. Never store a tab URL or window title.
                 if body not in (b"", b"record"):
@@ -352,18 +441,26 @@ class Handler(BaseHTTPRequestHandler):
             match = re.fullmatch(f"({ID})/points", path)
             if match:
                 folder = ROOT / match[1]
-                if folder in ACTIVE and is_take(folder) and not (folder / "take.webm").exists():
+                if folder in ACTIVE and folder not in DESKTOP and is_take(folder) and not media.recording(folder).is_file():
                     return pointer.serve(self, ROOT / "pointer.sock", json.loads(body), folder.name)
             match = re.fullmatch(f"({ID})/panel-theme", path)
             if match:
                 pointer.set_theme(match[1], body.decode())
                 return self.reply({})
-            match = re.fullmatch(f"({ID})/bounds", path)
+            match = re.fullmatch(f"({ID})/(link|cursor)", path)
             if match:
-                pointer.resize(match[1], json.loads(body))
+                folder = ROOT / match[1]
+                with LOCKS[folder]:
+                    if folder not in ACTIVE or folder in DESKTOP or load(folder).get("surface") != "browser":
+                        return self.reply({}, 409)
+                    data = json.loads(body)
+                    if match[2] == "link":
+                        pointer.link(match[1], data)
+                    else:
+                        annotations.append_track(folder, data)
                 return self.reply({})
             match = re.fullmatch(
-                f"({ID})/(chunk|mark|place|frame|skip|finish|release|transcribe|export|open|folder|original|open-export|trash|restore)", path)
+                f"({ID})/(chunk|mark|annotate|place|frame|skip|finish|release|transcribe|export|open|folder|original|open-export|trash|restore)", path)
             if match:
                 folder = ROOT / match[1]
                 action = match[2]
@@ -387,10 +484,13 @@ class Handler(BaseHTTPRequestHandler):
                 with lock:
                     if not is_take(folder):
                         return self.reply({}, 404)
+                    if folder in DESKTOP:
+                        return self.reply({}, 409)
                     if action in ("finish", "release"):
                         if folder in ACTIVE and body != ACTIVE[folder].encode():
                             return self.reply({}, 409)
                         ACTIVE.pop(folder, None)
+                        pointer.linked.discard(folder.name)
                         if action == "release":
                             return self.reply({})
                     result = change(folder, action, body)
@@ -431,6 +531,9 @@ def launch(url):
 def main():
     os.umask(0o077)
     ROOT.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if sys.argv[1:] and sys.argv[1:] != ["--no-browser"]:
+        import explore
+        return explore.main(ROOT, listing)
     with (ROOT / "server.lock").open("a+") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)

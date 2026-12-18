@@ -14,6 +14,7 @@ transcript-*.json
 timeline.json
 walkthrough.md
 mark-*.jpg
+scene-*.jpg
 overview.jpg
 pointer.sock
 server.lock
@@ -28,3 +29,5 @@ node_modules/
 dist/
 build/
 .DS_Store
+pointer.jsonl
+/extract-*/

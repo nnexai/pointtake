@@ -1,6 +1,11 @@
 """Recording-scoped desktop controls and one-shot shortcut helper."""
-import base64
+import time
+
+# Capture shortcut time before importing the control and IPC libraries.
+PRESSED = time.time() * 1000
+
 import json
+import math
 import os
 import re
 import secrets
@@ -10,12 +15,8 @@ import shutil
 import socket
 import sys
 import threading
-import time
 from pathlib import Path
 from queue import Empty, Queue
-
-# The shortcut process timestamps the gesture before loading GTK.
-PRESSED = time.time() * 1000
 
 
 def niri(*queries):
@@ -26,15 +27,6 @@ def niri(*queries):
         ipc.sendall(b"".join(json.dumps(q).encode() + b"\n" for q in queries))
         with ipc.makefile("rb") as replies:
             return [json.loads(replies.readline())["Ok"][q] for q in queries]
-
-
-def available():
-    # Require an idle compositor before opening the chooser. Don't guess which
-    # stream belongs to this recording if another cast is already running.
-    try:
-        return bool(os.environ.get("NIRI_SOCKET")) and not niri("Casts")[0]
-    except (OSError, ValueError, TypeError, KeyError):
-        return False
 
 
 def binding(config, layout):
@@ -57,7 +49,7 @@ def binding(config, layout):
 
 def instructions():
     if sys.platform == "darwin":
-        return 'Run pointtake --mark-time from Shortcuts to place a mark later.'
+        return 'Bind pointtake --mark to point or --mark-mode to click and draw.'
     if not os.environ.get('NIRI_SOCKET'):
         return ''
     config = Path(os.environ.get('XDG_CONFIG_HOME', Path.home() / '.config')) / 'niri/config.kdl'
@@ -72,11 +64,7 @@ def instructions():
 
 
 class UnknownBounds(ValueError):
-    """Direct pointing is unavailable. Use a preview or save only the time."""
-
-
-class TimeSaved(Exception):
-    """The recorder saved a timestamp without a position."""
+    """The compositor must supply a source-local cursor sample."""
 
 
 class Refused(ValueError):
@@ -92,14 +80,8 @@ def target(casts):
     return [cast["stream_id"], cast["target"]["Window"]["id"]]
 
 
-def geometry(window, output, frame):
-    if not window["is_focused"]:
-        raise ValueError
-    return window_bounds(window, output, frame)
-
-
 def window_bounds(window, output, frame):
-    """Caller verifies focus (shortcut) or workspace visibility (bar)."""
+    """The caller verifies workspace visibility on the captured display."""
     layout = window["layout"]
     w, h = layout["window_size"]
     logical = output["logical"]
@@ -124,26 +106,10 @@ def window_bounds(window, output, frame):
     return output["name"], x, y, w, h
 
 
-def focused(source, frame):
-    window, output, overview, casts = niri("FocusedWindow", "FocusedOutput", "OverviewState", "Casts")
-    if overview["is_open"] or target(casts) != source:
-        raise Refused("Close overview and check the shared source.")
-    if isinstance(source[1], str):
-        if not output or output["name"] != source[1]:
-            raise Refused("Focus the shared display.")
-        logical = output["logical"]
-        w, h = logical["width"], logical["height"]
-        if abs(frame[0] * h - frame[1] * w) > 2 * max(w, h):
-            raise UnknownBounds("Display bounds differ.")
-        return output["name"], 0, 0, w, h
-    if not window or window["id"] != source[1]:
-        raise Refused("Focus the window you shared and try again.")
-    return geometry(window, output, frame)
-
-
 # Only acknowledge a shortcut after the recorder has validated and saved it.
 pending = {}
 panels = {}
+linked = set()
 
 
 def valid_frame(frame):
@@ -159,28 +125,21 @@ def set_theme(take, theme):
         panel.send(json.dumps({"theme": theme}).encode())
 
 
-def resize(take, frame):
-    if not valid_frame(frame):
+def link(take, active):
+    if type(active) is not bool:
         raise ValueError
-    panel = panels.get(take)
-    if panel:
-        panel.send(json.dumps({"frame": frame}).encode())
-
-
-def preview(take, serial, data):
-    """Only answer a frame request from the current recording's own bar."""
-    panel = panels.get(take)
-    if not panel or panel.requested != serial:
-        return
-    panel.requested = None
-    panel.send(json.dumps({"preview": serial, "jpeg": base64.b64encode(data).decode("ascii")}).encode())
+    if active:
+        linked.add(take)
+    else:
+        linked.discard(take)
+    if panel := panels.get(take):
+        panel.send(json.dumps(dict(linked=active)).encode())
 
 
 class PanelProcess:
     """One line per message on both desktops. No global input or capture hook."""
 
     def __init__(self, options):
-        self.requested = None
         self.writer = threading.Lock()
         if sys.platform == "darwin":
             command = [Path(__file__).with_name("pointtake-mark")]
@@ -201,8 +160,7 @@ class PanelProcess:
         return self.process.stdout.fileno()
 
     def send(self, packet):
-        # Preview frames exceed PIPE_BUF. Never interleave a theme, resize or
-        # acknowledgement with an in-flight image from a different thread.
+        # Theme and status messages can come from different threads.
         with self.writer:
             data = memoryview(packet + b"\n")
             while data:
@@ -212,7 +170,7 @@ class PanelProcess:
                 data = data[written:]
 
     def read(self):
-        return self.process.stdout.readline(512).rstrip(b"\n")
+        return self.process.stdout.readline(262144).rstrip(b"\n")
 
     def close(self):
         self.process.stdin.close()
@@ -225,10 +183,11 @@ class PanelProcess:
 
 
 def relay(event, send, spatial):
-    if (not isinstance(event, dict) or set(event) not in ({"at"}, {"at", "x", "y"})
-            or not all(type(v) in (float, int) for v in event.values())
-            or ("x" in event and not (spatial and 0 <= event["x"] < 1 and 0 <= event["y"] < 1))
-            or not 0 <= time.time() * 1000 - event["at"] < 1200):
+    """The tab helper and recorder interpret hover in video time."""
+    if (not isinstance(event, dict) or set(event) not in ({"at"}, {"at", "hover"})
+            or type(event["at"]) not in (float, int) or not math.isfinite(event["at"])
+            or ("hover" in event and (not spatial or event["hover"] is not True))
+            or not -50 <= time.time() * 1000 - event["at"] < 1500):
         return b"?"
     token = secrets.token_hex(16)
     ack = pending[token] = Queue()
@@ -242,18 +201,13 @@ def relay(event, send, spatial):
 
 
 def serve(handler, path, request, take=None):
-    if not isinstance(request, dict) or type(request.get("locate")) is not bool:
+    if not isinstance(request, dict):
         raise ValueError
     frame = request.get("frame")
     started = request.get("started", int(time.time() * 1000))
     if not valid_frame(frame) or type(started) is not int or not 0 <= started < 2**53:
         raise ValueError
-    source = None
-    if request["locate"]:
-        try:
-            source = target(niri("Casts")[0])
-        except (ValueError, KeyError, TypeError, OSError):
-            pass
+    tab = request.get("tab") is True
 
     def send(data):
         handler.wfile.write(json.dumps(data).encode() + b"\n")
@@ -266,17 +220,12 @@ def serve(handler, path, request, take=None):
             handler.send_response(200)
             handler.send_header("Content-Type", "application/x-ndjson")
             handler.end_headers()
-            monitor = sys.platform == "darwin" and request.get("monitor") is True
-            mode = "screen" if monitor or (source and isinstance(source[1], str)) else (
-                "window" if source else "preview")
-            send({"ready": mode})
+            send({"ready": "tab" if tab else "frame"})
             if take and (sys.platform == "darwin" or
                          (os.environ.get("WAYLAND_DISPLAY") and os.environ.get("NIRI_SOCKET"))):
                 try:
-                    live = (isinstance(source[1], int) if source else
-                            request.get("tab") is True or request.get("window") is True)
-                    panel = PanelProcess(dict(source=source, frame=frame, live=live,
-                                              monitor=monitor, started=started))
+                    panel = PanelProcess(dict(source=None, frame=frame, native=False, linked=take in linked,
+                                              started=started, monitor=False))
                     panels[take] = panel
                 except OSError:
                     send({"panel": False})
@@ -303,18 +252,13 @@ def serve(handler, path, request, take=None):
                         event = json.loads(packet)
                         if not isinstance(event, dict):
                             raise ValueError
-                        if set(event) == {"preview"}:
-                            serial = event["preview"]
-                            if type(serial) is not int or not 0 < serial < 2**53:
-                                raise ValueError
-                            panel.requested = serial
-                            send(event)
+                        if event == {"command": "arm"}:
+                            if tab and take in linked:
+                                send({"arm": True})
                             continue
                         output = event.pop("output")
-                        size = event.pop("frame")
-                        if not valid_frame(size):
-                            raise ValueError
-                        reply = relay(event, lambda data: send(dict(data, aligned=size)), True)
+                        event.pop("frame")
+                        reply = relay(event, send, False)
                         panel.send(json.dumps({"output": output, "reply": reply.decode()}).encode())
                     except (OSError, ValueError, KeyError):
                         panels.pop(take, None)
@@ -325,24 +269,27 @@ def serve(handler, path, request, take=None):
                 with listener.accept()[0] as client:
                     client.settimeout(1.5)
                     try:
-                        client.sendall(json.dumps({"source": source, "frame": frame}).encode() + b"\n")
+                        client.sendall(json.dumps({"tab": tab and take in linked}).encode() + b"\n")
                         event = json.loads(client.makefile("rb").readline(512))
                         if select.select([handler.connection], [], [], 0)[0]:
                             return
-                        if sys.platform == "darwin" and event == {"command": "arm"}:
-                            if panel:
-                                panel.send(b'{"arm":true}')
-                            client.sendall(b"a" if panel else b"?")
-                        elif sys.platform == "darwin" and event == {"command": "stop"}:
+                        if event == {"command": "arm"}:
+                            if tab and take in linked:
+                                send({"arm": True})
+                                client.sendall(b"a")
+                            else:
+                                client.sendall(b"?")
+                        elif event == {"command": "stop"}:
                             send({"stop": True})
                             client.sendall(b"s")
                             return
                         else:
-                            client.sendall(relay(event, send, source))
+                            client.sendall(relay(event, send, tab and take in linked))
                     except (OSError, ValueError):
                         continue
         finally:
             path.unlink(missing_ok=True)
+            linked.discard(take)
             panels.pop(take, None)
             if panel:
                 panel.close()
@@ -390,117 +337,16 @@ def mark(path, time_only=False):
         hello = json.loads(client.makefile("rb").readline(512))
         if not isinstance(hello, dict):
             raise Refused("Old server. Finish recording, restart the server and reload Pointtake.")
-        source, frame = hello["source"], hello["frame"]
-
-        def submit(x=None, y=None, reason=""):
-            event = {"at": PRESSED}
-            if x is not None:
-                if focused(source, frame) != bounds:
-                    return False
-                event.update(x=x, y=y)
-            if time.time() * 1000 - PRESSED > 1100:
-                return False
-            client.sendall(json.dumps(event).encode() + b"\n")
-            reply = client.recv(1)
-            if reply == b"t":
-                raise TimeSaved("Time saved. " + reason + "Choose Place in replay to add the position.")
-            return reply == b"p"
-
-        if time_only or not source:
-            return submit()
-        try:
-            bounds = focused(source, frame)
-        except UnknownBounds as exc:
-            return submit(reason=str(exc) + " ")
-        try:
-            return overlay(bounds, submit)
-        except ImportError:
-            return submit(reason="Install GTK4 Layer Shell, PyGObject and Cairo for pointing. ")
-
-
-def overlay(bounds, submit):
-    # Load layer-shell before GTK. Never map a regular (focusable) window.
-    import ctypes
-    try:
-        ctypes.CDLL("libgtk4-layer-shell.so.0", ctypes.RTLD_GLOBAL)
-    except OSError as exc:
-        raise ImportError from exc
-    import cairo
-    import gi
-    try:
-        gi.require_version("Gtk4LayerShell", "1.0")
-        gi.require_version("Gtk", "4.0")
-        gi.require_version("Gdk", "4.0")
-    except ValueError as exc:
-        raise ImportError from exc
-    from gi.repository import Gdk, GLib, Gtk, Gtk4LayerShell as Layer
-
-    name, left, top, w, h = bounds
-    display = Gdk.Display.get_default()
-    if not display:
-        raise Refused("Wayland unavailable. Use the preview or bind --mark-time.")
-    monitor, = [m for m in display.get_monitors() if m.get_connector() == name]
-    win = Gtk.Window()
-    Layer.init_for_window(win)
-    if not Layer.is_layer_window(win):
-        raise ImportError
-    Layer.set_namespace(win, "pointtake")
-    Layer.set_layer(win, Layer.Layer.OVERLAY)
-    Layer.set_keyboard_mode(win, Layer.KeyboardMode.NONE)
-    Layer.set_monitor(win, monitor)
-    Layer.set_exclusive_zone(win, -1)
-    for edge, margin in [(Layer.Edge.TOP, top), (Layer.Edge.LEFT, left)]:
-        Layer.set_anchor(win, edge, True)
-        Layer.set_margin(win, edge, round(margin))
-    win.set_size_request(w, h)
-    style = Gtk.CssProvider()
-    # GTK can skip committing a completely transparent, empty surface.
-    style.load_from_data(b"window {background: rgba(0,0,0,0.004); box-shadow: none;}")
-    Gtk.StyleContext.add_provider_for_display(display, style, Gtk.STYLE_PROVIDER_PRIORITY_USER)
-    loop = GLib.MainLoop()
-    ring = Gtk.DrawingArea()
-    win.set_child(ring)
-    accepted = False
-    feedback = None
-
-    def enter(controller, x, y):
-        nonlocal accepted, feedback
-        controller.disconnect(on_enter)
-        win.get_surface().set_input_region(cairo.Region())
-        display.flush()
-        if win.get_width() != w or win.get_height() != h or not (0 <= x < w and 0 <= y < h):
-            loop.quit()
-            return
-        try:
-            accepted = submit(x / w, y / h)
-        except (TimeSaved, Refused) as exc:
-            feedback = exc
-        except (OSError, ValueError, KeyError, TypeError):
-            pass
-        if not accepted:
-            loop.quit()
-            return
-
-        def draw(area, ctx, width, height):
-            for stroke, rgb in [(7, (.08, .11, .13)), (4, (1, .79, .16))]:
-                ctx.arc(x, y, 17, 0, 6.284)
-                ctx.set_line_width(stroke)
-                ctx.set_source_rgb(*rgb)
-                ctx.stroke()
-
-        ring.set_draw_func(draw)
-        GLib.timeout_add(420, loop.quit)
-
-    motion = Gtk.EventControllerMotion()
-    on_enter = motion.connect("enter", enter)
-    win.add_controller(motion)
-    GLib.timeout_add(900, loop.quit)
-    win.present()
-    loop.run()
-    win.destroy()
-    if feedback:
-        raise feedback
-    return accepted
+        event = {"at": PRESSED}
+        if not time_only:
+            if not (hello.get("native") or hello.get("tab")):
+                raise Refused("Use system capture or link the shared tab with the Pointtake extension.")
+            event["hover"] = True
+        client.sendall(json.dumps(event).encode() + b"\n")
+        if client.recv(1) == (b"t" if time_only else b"p"):
+            return True
+        raise Refused("Frame not confirmed." if time_only else
+                      "Move the pointer inside the shared picture, then mark.")
 
 
 def notify(message):
@@ -521,7 +367,7 @@ def main():
     try:
         action = sys.argv[1] if len(sys.argv) > 1 else None
         if action in ("--start-recording", "--mark-mode", "--stop-recording"):
-            if sys.platform != "darwin":
+            if action == "--start-recording" and sys.platform != "darwin":
                 raise Refused(f"{action} is available only on macOS.")
             if action == "--start-recording":
                 start_recording(root)
@@ -530,16 +376,13 @@ def main():
             return 0
         elif mark(root / "pointer.sock", "--mark-time" in sys.argv):
             return 0
-        message = "No confirmation. Check Marks, focus the source and hold still or click the preview."
-    except TimeSaved as exc:
-        notify(str(exc))
-        return 0
+        message = "No confirmation. Check the recording."
     except Refused as exc:
         message = str(exc)
     except (FileNotFoundError, ConnectionRefusedError):
         message = "No shortcut session. Start recording or check Pointtake’s hint and restart after updates."
     except (OSError, ValueError, KeyError, TypeError):
-        message = "Check sharing and focus. Use the preview if the source changed."
+        message = "Check the active recording and shared source."
     notify(message)
     return 1
 
